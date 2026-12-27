@@ -1,11 +1,11 @@
 <?php
+require_once __DIR__ . '/db.php';
 const ADENA_SINGLE_BRANCH_MODE = true;
 
 function adena_single_config(): array {
   static $cfg = null;
   if ($cfg !== null) return $cfg;
-  $file = __DIR__ . '/../config.php';
-  $raw = is_file($file) ? include $file : [];
+  $raw = is_file(app_config_path()) ? app_config() : [];
   $app = is_array($raw) ? (array)($raw['app'] ?? []) : [];
   $code = strtoupper(trim((string)($app['unit_code'] ?? $app['branch_code'] ?? 'BLT')));
   $name = trim((string)($app['unit_name'] ?? $app['branch_name'] ?? 'Belitung'));

@@ -58,9 +58,10 @@ function upload_secure_delete(string $filename, string $type = 'image'): void {
     return;
   }
   $type = $type === 'doc' ? 'doc' : 'image';
-  $baseDir = $type === 'doc' ? UPLOAD_DOC : UPLOAD_IMG;
-  $path = $baseDir . basename($filename);
-  if (is_file($path)) {
-    @unlink($path);
+  foreach (adena_upload_directories($type) as $dir) {
+    $path = $dir . basename($filename);
+    if (is_file($path)) {
+      @unlink($path);
+    }
   }
 }

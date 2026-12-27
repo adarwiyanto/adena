@@ -28,9 +28,14 @@ if (!preg_match($pattern, $file)) {
   exit('Not found');
 }
 
-$baseDir = $type === 'doc' ? UPLOAD_DOC : UPLOAD_IMG;
-$path = $baseDir . $file;
-if (!is_file($path)) {
+$path = null;
+foreach (adena_upload_directories($type) as $dir) {
+  if (is_file($dir . $file) && is_readable($dir . $file)) {
+    $path = $dir . $file;
+    break;
+  }
+}
+if ($path === null) {
   http_response_code(404);
   exit('Not found');
 }

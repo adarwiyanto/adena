@@ -8,7 +8,7 @@ require_once __DIR__ . '/core/rbac.php';
 start_secure_session();
 
 if ((file_exists(__DIR__ . '/install/install.lock') === false && file_exists(__DIR__ . '/install/LOCK') === false)
-  && !file_exists(__DIR__ . '/config.php')) {
+  && !is_file(app_config_path())) {
   redirect('install/index.php');
 }
 

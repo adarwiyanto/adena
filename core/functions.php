@@ -161,6 +161,9 @@ function upload_is_legacy_path(string $path): bool {
 
 function upload_url(?string $path, string $type = 'image'): string {
   if (!$path) return '';
+  if ($type !== 'doc' && preg_match('~(?:^|/)(?:privateuploads|private_uploads)/hope/images/([a-f0-9]{32}\.(?:jpe?g|png))$~i', str_replace('\\', '/', $path), $matches)) {
+    $path = $matches[1];
+  }
   if (upload_is_legacy_path($path)) {
     return base_url($path);
   }

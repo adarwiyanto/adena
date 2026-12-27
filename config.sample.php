@@ -2,6 +2,9 @@
 // File contoh. Installer akan membuat config.php dari template ini.
 
 return [
+  'uploads' => [
+    'base_path' => '', // Folder absolut yang berisi images/ dan docs/.
+  ],
   'app' => [
     'name' => 'Hope Noodles Belitung',
     'base_url' => 'http://adena.co.id', // diset saat instalasi

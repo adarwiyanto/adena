@@ -1,9 +1,14 @@
 <?php
+require_once __DIR__ . '/../core/db.php';
 // Installer Adena: mengikuti schema DB referensi di /db/adena_install_schema.sql.
 // Prinsip: tidak membuat desain DB baru, tidak membawa data dump lama, hanya schema + owner pertama + setting minimal.
 $lock = __DIR__ . '/install.lock';
 $lockAlt = __DIR__ . '/LOCK';
-if (file_exists($lock) || file_exists($lockAlt)) {
+if (getenv('ADENA_CONFIG_FILE') && !is_file(app_config_path())) {
+  http_response_code(503);
+  exit('Konfigurasi Adena belum tersedia.');
+}
+if (file_exists($lock) || file_exists($lockAlt) || (getenv('ADENA_CONFIG_FILE') && is_file(app_config_path()))) {
   header('Location: ../adm.php');
   exit;
 }

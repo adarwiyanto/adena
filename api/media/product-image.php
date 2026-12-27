@@ -43,10 +43,7 @@ function media_safe_filename(?string $raw): string {
 }
 
 function media_candidate_dirs(): array {
-    $dirs = [];
-    if (defined('UPLOAD_IMG')) {
-        $dirs[] = UPLOAD_IMG;
-    }
+    $dirs = adena_upload_directories('image');
 
     // Fallbacks for cPanel layouts. This keeps the endpoint usable even if
     // HOPE_UPLOAD_BASE/config.local.php has not been updated yet.

@@ -1,10 +1,19 @@
 <?php
+function app_config_path(): string {
+  $configured = getenv('ADENA_CONFIG_FILE');
+  return $configured !== false && $configured !== '' ? $configured : __DIR__ . '/../config.php';
+}
+
 function app_config(): array {
   static $cfg = null;
   if ($cfg !== null) return $cfg;
 
-  $path = __DIR__ . '/../config.php';
-  if (!file_exists($path)) {
+  $path = app_config_path();
+  if (!is_file($path)) {
+    if (getenv('ADENA_CONFIG_FILE')) {
+      http_response_code(503);
+      exit('Konfigurasi Adena belum tersedia.');
+    }
     // Jika belum diinstal, arahkan ke installer.
     header('Location: install/index.php');
     exit;
