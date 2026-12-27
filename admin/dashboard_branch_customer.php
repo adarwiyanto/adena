@@ -210,5 +210,5 @@ $genderMapDash = ['male'=>'Laki-laki','female'=>'Perempuan','other'=>'Lainnya'];
     <div><strong>Jenis kelamin</strong><ul class="mini-list"><?php foreach($dashGenderGroups as $k=>$v): ?><li><?php echo e($genderMapDash[$k] ?? $k); ?>: <?php echo e((string)$v); ?></li><?php endforeach; ?></ul></div>
     <div><strong>Domisili teratas</strong><ul class="mini-list"><?php foreach(array_slice($dashDomicileGroups,0,6,true) as $k=>$v): ?><li><?php echo e($k); ?>: <?php echo e((string)$v); ?></li><?php endforeach; ?></ul></div>
   </div>
-  <p style="margin-top:12px"><a class="btn" href="<?php echo e(base_url('admin/customers.php')); ?>">Lihat Detail Customer</a></p>
+  <?php if (current_user_is_owner()): ?><p style="margin-top:12px"><a class="btn" href="<?php echo e(base_url('admin/customers.php')); ?>">Lihat Detail Customer</a></p><?php endif; ?>
 </div>
