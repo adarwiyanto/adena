@@ -5,6 +5,7 @@ require_once __DIR__ . '/core/security.php';
 require_once __DIR__ . '/core/auth.php';
 require_once __DIR__ . '/core/csrf.php';
 require_once __DIR__ . '/core/customer_auth.php';
+require_once __DIR__ . '/core/customer_profile.php';
 
 start_secure_session();
 ensure_landing_order_tables();
@@ -32,7 +33,67 @@ if (!$customer) {
 
 $stmt = db()->prepare("SELECT * FROM customers WHERE id = ? LIMIT 1");
 $stmt->execute([(int)$customer['id']]);
-$customer = $stmt->fetch() ?: $customer;
+$customer = $stmt->fetch();
+if (!$customer) {
+  customer_logout();
+  redirect(base_url('auth.php'));
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+  csrf_check();
+  $customerId = (int)$customer['id'];
+  try {
+    $action = (string)($_POST['action'] ?? '');
+    if ($action === 'save_profile') {
+      $name = trim((string)($_POST['name'] ?? ''));
+      $username = normalize_username((string)($_POST['username'] ?? ''));
+      $phone = trim((string)($_POST['phone'] ?? ''));
+      $email = trim((string)($_POST['email'] ?? ''));
+      $gender = (string)($_POST['gender'] ?? '');
+      $birthday = trim((string)($_POST['birth_date'] ?? ''));
+      $domicile = trim((string)($_POST['domicile'] ?? ''));
+      $instagram = ltrim(trim((string)($_POST['instagram'] ?? '')), '@');
+      validate_customer_identity($name, $username, $customerId);
+      if ($phone !== '' || !empty($customer['phone'])) validate_customer_phone($phone, $customerId);
+      $birthDate = DateTimeImmutable::createFromFormat('!Y-m-d', $birthday);
+      if ($birthday !== '' && (!$birthDate || $birthDate->format('Y-m-d') !== $birthday || $birthDate > new DateTimeImmutable('today'))) {
+        throw new InvalidArgumentException('Tanggal lahir tidak valid.');
+      }
+      if (!in_array($gender, ['', 'male', 'female', 'other'], true)) {
+        throw new InvalidArgumentException('Jenis kelamin tidak valid.');
+      }
+      $emailChanged = strcasecmp($email, (string)$customer['email']) !== 0;
+      if ($emailChanged) {
+        if (strlen($email) > 190 || !filter_var($email, FILTER_VALIDATE_EMAIL) || customer_email_exists($email, $customerId)) {
+          throw new InvalidArgumentException('Gunakan alamat email valid yang belum dipakai pelanggan lain.');
+        }
+        send_customer_email_code('customer_email_change', $email, [$customerId, $email, $customer['email']]);
+      }
+      $stmt = db()->prepare('UPDATE customers SET name=?, username=?, phone=?, gender=?, birth_date=?, domicile=?, instagram=? WHERE id=?');
+      $stmt->execute([$name, $username, $phone, $gender ?: null, $birthday ?: null, $domicile ?: null, $instagram ?: null, $customerId]);
+      $_SESSION['customer_notice'] = $emailChanged
+        ? 'Profil tersimpan. Masukkan kode yang dikirim ke email baru.'
+        : 'Profil tersimpan.';
+    } elseif ($action === 'confirm_email') {
+      [$pendingId, $email, $previousEmail] = confirm_customer_email_code('customer_email_change', (string)($_POST['email_code'] ?? ''));
+      if ($pendingId !== $customerId || $previousEmail !== $customer['email'] || customer_email_exists($email, $customerId)) {
+        throw new InvalidArgumentException('Perubahan email tidak dapat dikonfirmasi. Silakan mulai lagi.');
+      }
+      $stmt = db()->prepare('UPDATE customers SET email=? WHERE id=? AND email <=> ?');
+      $stmt->execute([$email, $customerId, $previousEmail]);
+      if ($stmt->rowCount() !== 1) {
+        throw new InvalidArgumentException('Email akun sudah berubah. Muat ulang halaman.');
+      }
+      $_SESSION['customer_notice'] = 'Email baru sudah aktif.';
+    }
+  } catch (InvalidArgumentException $e) {
+    $_SESSION['customer_err'] = $e->getMessage();
+  } catch (Throwable $e) {
+    $_SESSION['customer_err'] = 'Profil gagal disimpan. Periksa data dan coba lagi.';
+  }
+  redirect(base_url('customer.php'));
+}
+customer_sync_session($customer);
 
 $rewards = db()->query("
   SELECT lr.id, lr.points_required, p.name
@@ -127,6 +188,37 @@ $customCss = setting('custom_css', '');
           <div class="card" style="margin-top:12px;border-color:rgba(251,113,133,.35);background:rgba(251,113,133,.10)"><?php echo e($err); ?></div>
         <?php endif; ?>
 
+        <details class="card" style="margin-top:16px">
+          <summary>Edit profil</summary>
+          <form method="post">
+            <input type="hidden" name="_csrf" value="<?php echo e(csrf_token()); ?>">
+            <input type="hidden" name="action" value="save_profile">
+            <?php foreach (['name'=>'Nama', 'username'=>'Username', 'phone'=>'Nomor telepon', 'email'=>'Email', 'birth_date'=>'Tanggal lahir', 'domicile'=>'Domisili', 'instagram'=>'Instagram'] as $field => $label): ?>
+              <div class="row">
+                <label for="profile-<?php echo e($field); ?>"><?php echo e($label); ?></label>
+                <input id="profile-<?php echo e($field); ?>" name="<?php echo e($field); ?>" type="<?php echo ['email'=>'email', 'phone'=>'tel', 'birth_date'=>'date'][$field] ?? 'text'; ?>" value="<?php echo e((string)($customer[$field] ?? '')); ?>" <?php echo in_array($field, ['name', 'username'], true) ? 'required' : ''; ?>>
+              </div>
+            <?php endforeach; ?>
+            <div class="row">
+              <label for="profile-gender">Jenis kelamin</label>
+              <select id="profile-gender" name="gender">
+                <option value="">Belum diisi</option>
+                <?php foreach ($genderLabels as $value => $label): ?>
+                  <option value="<?php echo e($value); ?>" <?php echo ($customer['gender'] ?? '') === $value ? 'selected' : ''; ?>><?php echo e($label); ?></option>
+                <?php endforeach; ?>
+              </select>
+            </div>
+            <button class="btn" type="submit">Simpan profil</button>
+          </form>
+        </details>
+        <?php if (($_SESSION['customer_email_change']['data'][0] ?? null) === (int)$customer['id']): ?>
+          <form class="card" method="post">
+            <input type="hidden" name="_csrf" value="<?php echo e(csrf_token()); ?>">
+            <input type="hidden" name="action" value="confirm_email">
+            <div class="row"><label for="profile-email-code">Kode verifikasi email baru</label><input name="email_code" id="profile-email-code" inputmode="numeric" autocomplete="one-time-code" required></div>
+            <button class="btn" type="submit">Konfirmasi email</button>
+          </form>
+        <?php endif; ?>
         <div class="customer-grid" style="margin-top:16px">
           <div class="card">
             <h3 style="margin-top:0">Profil</h3>
