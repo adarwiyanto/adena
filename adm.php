@@ -32,7 +32,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
   $u = trim($_POST['username'] ?? '');
   $p = (string)($_POST['password'] ?? '');
   $remember = isset($_POST['remember_me']) && $_POST['remember_me'] === '1';
-  $rateId = ($u !== '' ? $u : 'guest') . '|' . ($_SERVER['REMOTE_ADDR'] ?? 'unknown');
+  $rateId = ($u !== '' ? strtolower($u) : 'guest') . '|' . ($_SERVER['REMOTE_ADDR'] ?? 'unknown');
   if (!rate_limit_check('admin_login', $rateId)) {
     $err = 'Terlalu banyak percobaan login. Silakan coba lagi nanti.';
   } elseif (login_attempt($u, $p, $remember)) {
@@ -48,7 +48,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if ($failedAttempts >= 3) {
       redirect(base_url('recovery.php'));
     }
-    $err = 'Username atau password salah.';
+    $err = 'Username/email atau password salah.';
   }
 }
 $appName = app_config()['app']['name'];
@@ -83,7 +83,7 @@ $appName = app_config()['app']['name'];
       <form method="post" class="admin-login">
         <input type="hidden" name="_csrf" value="<?php echo e(csrf_generate_token()); ?>">
         <div class="row">
-          <label>Username</label>
+          <label>Username / Email</label>
           <input name="username" autocomplete="username" required>
         </div>
         <div class="row">

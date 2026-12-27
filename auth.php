@@ -6,6 +6,7 @@ require_once __DIR__ . '/core/auth.php';
 require_once __DIR__ . '/core/csrf.php';
 require_once __DIR__ . '/core/customer_auth.php';
 require_once __DIR__ . '/core/auth_helpers.php';
+require_once __DIR__ . '/core/customer_profile.php';
 
 start_secure_session();
 ensure_landing_order_tables();
@@ -32,31 +33,41 @@ if ($customer) {
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
   csrf_check();
   $action = (string)($_POST['action'] ?? 'login');
-  $mode = $action === 'register' ? 'register' : 'login';
+  $mode = in_array($action, ['register', 'confirm_register'], true) ? 'register' : 'login';
   try {
+    $registrationData = null;
     if ($action === 'login') {
       $username = normalize_username((string)($_POST['username'] ?? ''));
       $password = (string)($_POST['password'] ?? '');
+      $accountType = (string)($_POST['account_type'] ?? '');
       if ($username === '' || $password === '') {
-        throw new Exception('Username dan password wajib diisi.');
+        throw new Exception('Username/email dan password wajib diisi.');
       }
-      $rateId = $username . '|' . ($_SERVER['REMOTE_ADDR'] ?? 'unknown');
+      $rateId = strtolower($username) . '|' . ($_SERVER['REMOTE_ADDR'] ?? 'unknown');
       if (!rate_limit_check('unified_login', $rateId)) {
         throw new Exception('Terlalu banyak percobaan login. Silakan coba lagi nanti.');
       }
 
-      if (login_attempt($username, $password)) {
+      if ($accountType === '' && filter_var($username, FILTER_VALIDATE_EMAIL)) {
+        $stmt = db()->prepare('SELECT 1 FROM users WHERE email=? LIMIT 1');
+        $stmt->execute([$username]);
+        if ($stmt->fetchColumn() && customer_email_exists($username)) {
+          rate_limit_record('unified_login', $rateId);
+          throw new Exception('Pilih jenis akun Pegawai atau Pelanggan untuk melanjutkan.');
+        }
+      }
+      if (in_array($accountType, ['', 'employee'], true) && login_attempt($username, $password)) {
         rate_limit_clear('unified_login', $rateId);
         $me = current_user();
         redirect(resolve_default_landing_page_for_user($me));
       }
-      if (customer_login_by_username($username, $password)) {
+      if (in_array($accountType, ['', 'customer'], true) && customer_login_by_identifier($username, $password)) {
         rate_limit_clear('unified_login', $rateId);
         $_SESSION['customer_notice'] = 'Login berhasil.';
         redirect(base_url('customer.php'));
       }
       rate_limit_record('unified_login', $rateId);
-      throw new Exception('Username atau password salah.');
+      throw new Exception('Username/email atau password salah.');
     }
 
     if ($action === 'register') {
@@ -71,21 +82,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       $instagram = trim((string)($_POST['instagram'] ?? ''));
       if ($instagram !== '' && $instagram[0] === '@') $instagram = substr($instagram, 1);
 
-      if ($name === '') throw new Exception('Nama wajib diisi.');
-      if ($username === '') throw new Exception('Username wajib diisi.');
-      if (!is_valid_username_format($username)) {
-        throw new Exception('Format username tidak valid. Gunakan huruf/angka/underscore/titik/strip tanpa spasi.');
-      }
-      if (username_exists_anywhere($username)) {
-        throw new Exception('Username sudah digunakan. Silakan gunakan username lain.');
-      }
-      if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+      if (strlen($email) > 190 || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
         throw new Exception('Email wajib valid.');
-      }
-      $stmt = db()->prepare("SELECT id FROM customers WHERE email = ? LIMIT 1");
-      $stmt->execute([$email]);
-      if ($stmt->fetch()) {
-        throw new Exception('Email sudah terdaftar, diminta memasukan email lainnya.');
       }
       if ($phone === '') throw new Exception('Nomor telepon wajib diisi.');
       if (!preg_match('/^[0-9+][0-9\\s\\-]{6,20}$/', $phone)) {
@@ -107,20 +105,34 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         throw new Exception('Verifikasi reCAPTCHA gagal.');
       }
 
-      if ($phone !== '') {
-        $stmt = db()->prepare("SELECT id FROM customers WHERE phone = ? LIMIT 1");
-        $stmt->execute([$phone]);
-        if ($stmt->fetch()) {
-          throw new Exception('Nomor telepon sudah terdaftar.');
-        }
-      }
-
       $hash = password_hash($password, PASSWORD_DEFAULT);
+      $data = [$name, $username, $email, $phone, $hash, $gender, $birthDate, $domicile, $instagram];
+      $stmt = db()->prepare('SELECT 1 FROM users WHERE email=? LIMIT 1');
+      $stmt->execute([$email]);
+      if ($stmt->fetchColumn() || customer_email_exists($email)) {
+        send_customer_email_code('customer_registration', $email, $data);
+        $notice = 'Kode verifikasi telah dikirim ke email Anda.';
+      } else {
+        $registrationData = $data;
+      }
+    }
+
+    if ($action === 'confirm_register') {
+      $registrationData = confirm_customer_email_code('customer_registration', (string)($_POST['email_code'] ?? ''));
+    }
+
+    if ($registrationData !== null) {
+      [$name, $username, $email, $phone] = $registrationData;
+      if (customer_email_exists($email)) {
+        throw new Exception('Email sudah terdaftar sebagai pelanggan. Silakan masuk dengan akun yang ada.');
+      }
+      validate_customer_identity($name, $username);
+      validate_customer_phone($phone);
       $stmt = db()->prepare("
         INSERT INTO customers (name, username, email, phone, password_hash, gender, birth_date, domicile, instagram)
         VALUES (?,?,?,?,?,?,?,?,?)
       ");
-      $stmt->execute([$name, $username, $email !== '' ? $email : null, $phone !== '' ? $phone : null, $hash, $gender, $birthDate, $domicile, $instagram !== '' ? $instagram : null]);
+      $stmt->execute($registrationData);
       $customerId = (int)db()->lastInsertId();
       $stmt = db()->prepare("SELECT * FROM customers WHERE id = ? LIMIT 1");
       $stmt->execute([$customerId]);
@@ -131,6 +143,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       $_SESSION['customer_notice'] = 'Pendaftaran berhasil. Selamat datang!';
       redirect(base_url('customer.php'));
     }
+  } catch (PDOException $e) {
+    $err = 'Data akun tidak dapat disimpan. Periksa kembali data atau coba lagi nanti.';
   } catch (Throwable $e) {
     $err = $e->getMessage();
   }
@@ -177,8 +191,16 @@ $customCss = setting('custom_css', '');
           <input type="hidden" name="_csrf" value="<?php echo e(csrf_token()); ?>">
           <input type="hidden" name="action" value="login">
           <div class="row">
-            <label>Username</label>
-            <input name="username" autocomplete="username" required>
+            <label>Username / Email</label>
+            <input name="username" autocomplete="username" value="<?php echo e((string)($_POST['username'] ?? '')); ?>" required>
+          </div>
+          <div class="row">
+            <label for="account-type">Jenis akun</label>
+            <select name="account_type" id="account-type">
+              <option value="">Deteksi otomatis</option>
+              <option value="employee" <?php echo ($_POST['account_type'] ?? '') === 'employee' ? 'selected' : ''; ?>>Pegawai</option>
+              <option value="customer" <?php echo ($_POST['account_type'] ?? '') === 'customer' ? 'selected' : ''; ?>>Pelanggan</option>
+            </select>
           </div>
           <div class="row">
             <label>Password</label>
@@ -187,13 +209,21 @@ $customCss = setting('custom_css', '');
           <button class="btn" type="submit">Masuk</button>
         </form>
       <?php else: ?>
+        <?php if (!empty($_SESSION['customer_registration'])): ?>
+          <form method="post">
+            <input type="hidden" name="_csrf" value="<?php echo e(csrf_token()); ?>">
+            <input type="hidden" name="action" value="confirm_register">
+            <div class="row"><label for="register-code">Kode verifikasi email</label><input id="register-code" name="email_code" inputmode="numeric" autocomplete="one-time-code" required></div>
+            <button class="btn btn-primary" type="submit">Konfirmasi email</button>
+          </form>
+        <?php endif; ?>
         <form method="post" class="customer-register">
           <input type="hidden" name="_csrf" value="<?php echo e(csrf_token()); ?>">
           <input type="hidden" name="action" value="register">
           <div class="row"><label>Nama</label><input name="name" required></div>
           <div class="row"><label>Username</label><input name="username" required></div>
-          <div class="row"><label>Email (opsional)</label><input name="email" type="email"></div>
-          <div class="row"><label>No HP / WhatsApp (opsional)</label><input name="phone" type="tel" inputmode="tel"></div>
+          <div class="row"><label>Email</label><input name="email" type="email" maxlength="190" required></div>
+          <div class="row"><label>No HP / WhatsApp</label><input name="phone" type="tel" inputmode="tel" required></div>
           <div class="row"><label>Password</label><input name="password" type="password" minlength="6" required></div>
           <div class="row">
             <label>Jenis Kelamin</label>

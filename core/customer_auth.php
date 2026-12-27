@@ -110,9 +110,17 @@ function customer_login(string $phone, string $password): bool {
 }
 
 function customer_login_by_username(string $username, string $password): bool {
+  return customer_login_by_identifier($username, $password);
+}
+
+function customer_login_by_identifier(string $username, string $password): bool {
   $username = normalize_username($username);
   if ($username === '') return false;
-  $customer = customer_find_by_username($username);
+  $column = filter_var($username, FILTER_VALIDATE_EMAIL) ? 'email' : 'username';
+  $stmt = db()->prepare("SELECT * FROM customers WHERE $column = ? LIMIT 2");
+  $stmt->execute([$username]);
+  $customer = $stmt->fetch();
+  if ($stmt->fetch()) return false;
   if (!$customer) {
     return false;
   }

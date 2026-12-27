@@ -187,17 +187,18 @@ function current_user(): ?array {
 function login_attempt(string $username, string $password, bool $remember = false): bool {
   ensure_user_profile_columns();
   ensure_rbac_schema();
+  $column = filter_var($username, FILTER_VALIDATE_EMAIL) ? 'email' : 'username';
   $stmt = db()->prepare("
     SELECT u.id, u.username, u.name, u.role, u.role_id, u.email, u.avatar_path, u.password_hash,
            r.role_key, r.role_name
     FROM users u
     LEFT JOIN roles r ON r.id = u.role_id
-    WHERE u.username=?
-    LIMIT 1
+    WHERE u.$column=?
+    LIMIT 2
   ");
   $stmt->execute([$username]);
   $u = $stmt->fetch();
-  if (!$u) return false;
+  if (!$u || $stmt->fetch()) return false;
   $hash = (string)$u['password_hash'];
   $verified = password_verify($password, $hash);
   if (!$verified) {
