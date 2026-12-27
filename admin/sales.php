@@ -8,6 +8,7 @@ require_once __DIR__ . '/../lib/upload_secure.php';
 require_once __DIR__ . '/../core/rbac.php';
 require_once __DIR__ . '/../core/inventory.php';
 require_once __DIR__ . '/../core/sales_revision.php';
+require_once __DIR__ . '/../core/sale_cancellation.php';
 
 start_secure_session();
 require_admin();
@@ -18,12 +19,15 @@ ensure_sales_payment_bank_column();
 ensure_inventory_module_schema();
 ensure_rbac_schema();
 ensure_sales_revision_schema();
+ensure_sale_cancellation_schema(db());
 
 $err = '';
+$notice = $_SESSION['sale_cancellation_notice'] ?? '';
+unset($_SESSION['sale_cancellation_notice']);
 $me = require_menu_access('sales', 'view');
 $canCreateSales = has_menu_access($me, 'sales', 'create');
 $canEditSales = has_menu_access($me, 'sales', 'edit');
-$canDeleteSales = has_menu_access($me, 'sales', 'delete');
+$canDeleteSales = current_user_is_owner() && has_menu_access($me, 'sales', 'delete');
 $canApproveSales = has_menu_access($me, 'sales', 'approve');
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
   csrf_check();
@@ -37,48 +41,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
   try {
     if ($action === 'delete') {
-      if (($me['role'] ?? '') !== 'owner') {
+      if (!$canDeleteSales) {
         throw new Exception('Hanya owner yang bisa menghapus transaksi.');
       }
-      if ($transactionCode !== '' && strpos($transactionCode, 'LEGACY-') !== 0) {
-        $stmt = db()->prepare("SELECT DISTINCT payment_proof_path FROM sales WHERE transaction_code=?");
-        $stmt->execute([$transactionCode]);
-        $paths = $stmt->fetchAll();
-        foreach ($paths as $row) {
-          if (!empty($row['payment_proof_path'])) {
-            if (upload_is_legacy_path($row['payment_proof_path'])) {
-              $fullPath = realpath(__DIR__ . '/../' . $row['payment_proof_path']);
-              $uploadsDir = realpath(__DIR__ . '/../uploads/qris');
-              if ($fullPath && $uploadsDir && strpos($fullPath, $uploadsDir . DIRECTORY_SEPARATOR) === 0 && is_file($fullPath)) {
-                unlink($fullPath);
-              }
-            } else {
-              upload_secure_delete($row['payment_proof_path'], 'image');
-            }
-          }
-        }
-        rollback_sale_stock_in_by_transaction_code($transactionCode, (int)($me['id'] ?? 0), 'Rollback hapus transaksi');
-        $stmt = db()->prepare("DELETE FROM sales WHERE transaction_code=?");
-        $stmt->execute([$transactionCode]);
-      } else {
-        if ($legacySaleId <= 0) throw new Exception('Transaksi tidak ditemukan.');
-        $stmt = db()->prepare("SELECT payment_proof_path FROM sales WHERE id=?");
-        $stmt->execute([$legacySaleId]);
-        $sale = $stmt->fetch();
-        if (!empty($sale['payment_proof_path'])) {
-          if (upload_is_legacy_path($sale['payment_proof_path'])) {
-            $fullPath = realpath(__DIR__ . '/../' . $sale['payment_proof_path']);
+      $result = cancel_owner_sale(db(), $transactionCode, $legacySaleId, (int)$me['id']);
+      $_SESSION['sale_cancellation_notice'] = $result['review']
+        ? 'Transaksi ' . $result['code'] . ' dihapus. Catatan poin belum lengkap. Periksa saldo pelanggan dan koreksi bila diperlukan.'
+        : 'Transaksi dihapus. Stok dan poin terkait sudah dikoreksi.';
+      foreach ($result['paths'] as $path) {
+        try {
+          $stmt = db()->prepare('SELECT 1 FROM sales WHERE payment_proof_path=? LIMIT 1');
+          $stmt->execute([$path]);
+          if ($stmt->fetchColumn()) continue;
+          if (upload_is_legacy_path($path)) {
+            $fullPath = realpath(__DIR__ . '/../' . $path);
             $uploadsDir = realpath(__DIR__ . '/../uploads/qris');
             if ($fullPath && $uploadsDir && strpos($fullPath, $uploadsDir . DIRECTORY_SEPARATOR) === 0 && is_file($fullPath)) {
               unlink($fullPath);
             }
           } else {
-            upload_secure_delete($sale['payment_proof_path'], 'image');
+            upload_secure_delete($path, 'image');
           }
+        } catch (Throwable $e) {
+          error_log('Pembersihan bukti pembayaran gagal: ' . $e->getMessage());
         }
-        rollback_sale_stock_in_by_sale_id($legacySaleId, (int)($me['id'] ?? 0), 'Rollback hapus transaksi legacy');
-        $stmt = db()->prepare("DELETE FROM sales WHERE id=?");
-        $stmt->execute([$legacySaleId]);
       }
       redirect(base_url('admin/sales.php'));
     }
@@ -148,14 +134,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $total = $price * $qty;
 
     $transactionCode = 'TRX-' . date('YmdHis') . '-' . strtoupper(bin2hex(random_bytes(2)));
+    db()->beginTransaction();
     $stmt = db()->prepare("INSERT INTO sales (transaction_code, base_sale_code, revision_suffix, revision_no, is_active_revision, revision_status, original_sale_id, product_id, qty, price_each, total, created_by, branch_id) VALUES (?,?,NULL,0,1,'active',NULL,?,?,?,?,?,?)");
     $stmt->execute([$transactionCode, $transactionCode, $product_id, $qty, $price, $total, (int)($me['id'] ?? 0), $branchId]);
     $saleId = (int)db()->lastInsertId();
     db()->prepare("UPDATE sales SET original_sale_id=? WHERE id=?")->execute([$saleId, $saleId]);
     apply_sale_stock_out_by_sale_id($saleId, (int)($me['id'] ?? 0), 'Penjualan admin/web');
+    record_sale_loyalty(db(), $transactionCode, null, null, 0, 0);
+    db()->commit();
 
     redirect(base_url('admin/sales.php'));
   } catch (Throwable $e) {
+    if (db()->inTransaction()) db()->rollBack();
     $err = $e->getMessage();
   }
 }
@@ -429,6 +419,7 @@ $customCss = setting('custom_css', '');
       <div class="grid cols-2">
         <div class="card">
           <h3 style="margin-top:0">Transaksi Baru</h3>
+          <?php if ($notice): ?><div class="card" role="status"><?php echo e($notice); ?></div><?php endif; ?>
           <?php if ($err): ?>
             <div class="card" style="border-color:rgba(251,113,133,.35);background:rgba(251,113,133,.10)"><?php echo e($err); ?></div>
           <?php endif; ?>

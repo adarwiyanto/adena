@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__ . '/../core/sale_cancellation.php';
 require_once __DIR__ . '/../core/db.php';
 require_once __DIR__ . '/../core/functions.php';
 require_once __DIR__ . '/../core/security.php';
@@ -37,6 +38,7 @@ ensure_sales_transaction_code_column();
 ensure_sales_user_column();
 ensure_pos_print_jobs_table();
 ensure_inventory_module_schema();
+ensure_sale_cancellation_schema(db());
 ensure_pos_shift_schema();
 ensure_payment_methods_table();
 ensure_qris_banks_table();
@@ -80,6 +82,7 @@ foreach ($products as $p) {
 
 $cart = $_SESSION['pos_cart'] ?? [];
 $rewardCart = $_SESSION['pos_reward_cart'] ?? [];
+$rewardReservations = $_SESSION['pos_reward_reservations'] ?? [];
 $bypassItems = $_SESSION['pos_bypass_items'] ?? [];
 $itemDiscounts = $_SESSION['pos_item_discounts'] ?? [];
 $activeOrderId = $_SESSION['pos_order_id'] ?? null;
@@ -141,6 +144,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     } elseif ($action === 'new_transaction') {
       $cart = [];
       $rewardCart = [];
+      $rewardReservations = [];
       $bypassItems = [];
       $itemDiscounts = [];
       $_SESSION['pos_item_discounts'] = [];
@@ -242,6 +246,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       $stmt->execute([$orderId]);
       $_SESSION['pos_order_id'] = $orderId;
       $rewardCart = [];
+      $rewardReservations = [];
       $_SESSION['pos_notice'] = 'Pesanan ' . $order['order_code'] . ' dimuat ke keranjang.';
     } elseif ($action === 'claim_reward') {
       $db = db();
@@ -274,8 +279,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       if ($currentPoints < $pointsRequired) {
         throw new Exception('Poin tidak mencukupi untuk klaim reward.');
       }
-      $stmt = $db->prepare("UPDATE customers SET loyalty_points = loyalty_points - ? WHERE id = ?");
-      $stmt->execute([$pointsRequired, (int)$order['customer_id']]);
+      $stmt = $db->prepare("UPDATE customers SET loyalty_points = loyalty_points - ? WHERE id = ? AND loyalty_points >= ?");
+      $stmt->execute([$pointsRequired, (int)$order['customer_id'], $pointsRequired]);
+      if ($stmt->rowCount() !== 1) throw new Exception('Poin tidak mencukupi untuk klaim reward.');
+      $rewardReservations[$rewardId][] = $pointsRequired;
       $rewardCart[$rewardId] = ($rewardCart[$rewardId] ?? 0) + 1;
       $_SESSION['pos_notice'] = 'Reward ditambahkan ke keranjang sebagai gratis.';
     } elseif ($action === 'remove_reward') {
@@ -303,7 +310,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       }
       $qty = (int)$rewardCart[$rewardId];
       unset($rewardCart[$rewardId]);
-      $refundPoints = (int)$reward['points_required'] * $qty;
+      $recorded = $rewardReservations[$rewardId] ?? [];
+      unset($rewardReservations[$rewardId]);
+      $refundPoints = array_sum($recorded) + (int)$reward['points_required'] * ($qty - count($recorded));
       $stmt = $db->prepare("UPDATE customers SET loyalty_points = loyalty_points + ? WHERE id = ?");
       $stmt->execute([$refundPoints, (int)$order['customer_id']]);
       $_SESSION['pos_notice'] = 'Reward dihapus dari keranjang dan poin dikembalikan.';
@@ -355,24 +364,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       $customerPhone = pos_normalize_customer_phone((string)($_POST['customer_phone'] ?? ''));
       $customerGender = trim((string)($_POST['customer_gender'] ?? ''));
       if (!in_array($customerGender, ['', 'male', 'female'], true)) $customerGender = '';
+      $db = db();
+      $db->beginTransaction();
+      $orderId = !empty($_SESSION['pos_order_id']) ? (int)$_SESSION['pos_order_id'] : null;
       $customerId = null;
-      if ($customerPhone !== '') {
+      if ($orderId === null && $customerPhone !== '') {
         if ($customerName === '') throw new Exception('Nama pelanggan wajib diisi untuk nomor HP baru.');
-        $lookup = db()->prepare("SELECT id, name, gender FROM customers WHERE phone=? LIMIT 1");
-        $lookup->execute([$customerPhone]);
+        $lookup = $db->prepare("SELECT id, name, gender FROM customers WHERE phone IN (?,?,?) ORDER BY phone=? DESC LIMIT 1");
+        $lookup->execute([$customerPhone, '+' . $customerPhone, '0' . substr($customerPhone, 2), $customerPhone]);
         $existingCustomer = $lookup->fetch();
         if ($existingCustomer) {
           $customerId = (int)$existingCustomer['id'];
           $customerName = (string)$existingCustomer['name'];
           $customerGender = (string)($existingCustomer['gender'] ?? $customerGender);
         } else {
-          $createCustomer = db()->prepare("INSERT INTO customers (name, phone, gender) VALUES (?,?,?)");
+          $createCustomer = $db->prepare("INSERT INTO customers (name, phone, gender) VALUES (?,?,?)");
           $createCustomer->execute([$customerName, $customerPhone, $customerGender !== '' ? $customerGender : null]);
           $customerId = (int)db()->lastInsertId();
         }
       }
-      $db = db();
-      $db->beginTransaction();
       $branchId = pos_safe_branch_id();
       $transactionCode = 'TRX-' . date('YmdHis') . '-' . strtoupper(bin2hex(random_bytes(2)));
       $transactionGroupUuid = trim((string)($_POST['transaction_group_uuid'] ?? ''));
@@ -380,7 +390,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $transactionGroupUuid = 'GRP-' . date('YmdHis') . '-' . strtoupper(bin2hex(random_bytes(4)));
       }
       $offlineUuid = trim((string)($_POST['offline_uuid'] ?? ''));
-      $stmt = $db->prepare("INSERT INTO sales (transaction_code, transaction_group_uuid, offline_uuid, sync_status, base_sale_code, revision_suffix, revision_no, is_active_revision, revision_status, original_sale_id, product_id, qty, price_each, total, payment_method, payment_proof_path, payment_bank, guide_name, discount_amount, discount_type, tx_discount_amount, tx_discount_type, customer_id, customer_name, customer_phone, created_by, shift_id) VALUES (?,?,?, ?, ?,NULL,0,1,'active',NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+      $stmt = $db->prepare("INSERT INTO sales (transaction_code, transaction_group_uuid, offline_uuid, sync_status, base_sale_code, revision_suffix, revision_no, is_active_revision, revision_status, original_sale_id, product_id, qty, price_each, total, payment_method, payment_proof_path, payment_bank, guide_name, discount_amount, discount_type, tx_discount_amount, tx_discount_type, customer_id, customer_name, customer_phone, created_by, shift_id) VALUES (?,?,?,?,?,NULL,0,1,'active',NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
       $receiptItems = [];
       $receiptTotal = 0.0;
       $autoProductionIds = [];
@@ -461,9 +471,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
           ? round($grossSubtotal * $itemDiscAmt / 100, 2)
           : min($itemDiscAmt, $grossSubtotal);
         $total = max(0.0, $grossSubtotal - $itemDiscValue);
-        $saleOfflineUuid = $offlineUuid !== '' ? $offlineUuid : null;
+        $saleOfflineUuid = $offlineUuid !== '' && !$receiptItems ? $offlineUuid : null;
         $saleSyncStatus = $offlineUuid !== '' ? 'pending' : 'synced';
-        $stmt->execute([$transactionCode, $transactionGroupUuid, $saleOfflineUuid, $saleSyncStatus, $transactionCode, (int)$pid, $qty, $price, $total, $paymentMethod, $paymentProofPath, $paymentBank, $guideName, $itemDiscAmt, $itemDiscType, $txDiscountAmt, $txDiscountType, (int)($me['id'] ?? 0), (int)$activeShift['id']]);
+        $stmt->execute([$transactionCode, $transactionGroupUuid, $saleOfflineUuid, $saleSyncStatus, $transactionCode, (int)$pid, $qty, $price, $total, $paymentMethod, $paymentProofPath, $paymentBank, $guideName, $itemDiscAmt, $itemDiscType, $txDiscountAmt, $txDiscountType, $customerId, $customerId ? $customerName : null, $customerId ? $customerPhone : null, (int)$me['id'], (int)$activeShift['id']]);
         $stmtUpdateBranch = $db->prepare("UPDATE sales SET branch_id=? WHERE id=?");
         $saleId = (int)$db->lastInsertId();
         $stmtUpdateBranch->execute([$branchId, $saleId]);
@@ -526,7 +536,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
           if ($qty <= 0) {
             continue;
           }
-          $stmt->execute([$transactionCode, $transactionGroupUuid, null, 'synced', $transactionCode, $pid, $qty, 0, 0, $paymentMethod, $paymentProofPath, $paymentBank, $guideName, 0, 'fixed', $txDiscountAmt, $txDiscountType, (int)($me['id'] ?? 0), (int)$activeShift['id']]);
+          $saleOfflineUuid = $offlineUuid !== '' && !$receiptItems ? $offlineUuid : null;
+          $saleSyncStatus = $offlineUuid !== '' ? 'pending' : 'synced';
+          $stmt->execute([$transactionCode, $transactionGroupUuid, $saleOfflineUuid, $saleSyncStatus, $transactionCode, $pid, $qty, 0, 0, $paymentMethod, $paymentProofPath, $paymentBank, $guideName, 0, 'fixed', $txDiscountAmt, $txDiscountType, $customerId, null, null, (int)$me['id'], (int)$activeShift['id']]);
           $saleId = (int)$db->lastInsertId();
           $stmtUpdateBranch = $db->prepare("UPDATE sales SET branch_id=? WHERE id=?");
           $stmtUpdateBranch->execute([$branchId, $saleId]);
@@ -564,39 +576,43 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       if ($firstId > 0) {
         $db->prepare("UPDATE sales SET original_sale_id=? WHERE transaction_code=?")->execute([$firstId, $transactionCode]);
       }
-      $db->commit();
-      if (!empty($_SESSION['pos_order_id'])) {
-        $orderId = (int)$_SESSION['pos_order_id'];
-        $stmt = $db->prepare("UPDATE orders SET status='completed', completed_at=NOW() WHERE id=?");
-        $stmt->execute([$orderId]);
-        $stmt = $db->prepare("
-          SELECT c.id, c.loyalty_remainder
-          FROM orders o
-          JOIN customers c ON c.id = o.customer_id
-          WHERE o.id = ?
-          LIMIT 1
-        ");
-        $stmt->execute([$orderId]);
-        $customer = $stmt->fetch();
-        if ($customer) {
-          $pointValue = (int)setting('loyalty_point_value', '0');
-          if ($pointValue > 0) {
-            $remainderMode = (string)setting('loyalty_remainder_mode', 'discard');
-            $carryRemainder = $remainderMode === 'carry';
-            $customerRemainder = (int)($customer['loyalty_remainder'] ?? 0);
-            $totalForPoints = (int)round($receiptTotal) + ($carryRemainder ? $customerRemainder : 0);
-            $pointsEarned = intdiv($totalForPoints, $pointValue);
-            $newRemainder = $carryRemainder ? ($totalForPoints % $pointValue) : 0;
-            $stmt = $db->prepare("
-              UPDATE customers
-              SET loyalty_points = loyalty_points + ?, loyalty_remainder = ?
-              WHERE id = ?
-            ");
-            $stmt->execute([$pointsEarned, $newRemainder, (int)$customer['id']]);
-          }
+      $pointsEarned = 0;
+      $pointsSpent = 0;
+      $carryValue = 0;
+      $customerRemainder = null;
+      $newRemainder = null;
+      foreach ($rewardCart as $rewardId => $qty) {
+        $recorded = $rewardReservations[$rewardId] ?? [];
+        if (count($recorded) !== (int)$qty) {
+          $pointsSpent = null;
+          break;
         }
-        unset($_SESSION['pos_order_id']);
+        $pointsSpent += array_sum($recorded);
       }
+      if ($orderId !== null) {
+        $stmt = $db->prepare("UPDATE orders SET status='completed', completed_at=NOW() WHERE id=? AND status='processing'");
+        $stmt->execute([$orderId]);
+        if ($stmt->rowCount() !== 1) throw new Exception('Pesanan sudah diproses atau dibatalkan.');
+        $stmt = $db->prepare('SELECT customer_id FROM orders WHERE id=?');
+        $stmt->execute([$orderId]);
+        $customerId = (int)$stmt->fetchColumn() ?: null;
+      }
+      $pointValue = (int)setting('loyalty_point_value', '0');
+      if ($orderId !== null && $customerId && $pointValue > 0) {
+        $stmt = $db->prepare('SELECT loyalty_remainder FROM customers WHERE id=? FOR UPDATE');
+        $stmt->execute([$customerId]);
+        $customerRemainder = (int)$stmt->fetchColumn();
+        $carryRemainder = (string)setting('loyalty_remainder_mode', 'discard') === 'carry';
+        $carryValue = $carryRemainder ? $pointValue : 0;
+        $totalForPoints = (int)round($receiptTotal) + ($carryRemainder ? $customerRemainder : 0);
+        $pointsEarned = intdiv($totalForPoints, $pointValue);
+        $newRemainder = $carryRemainder ? ($totalForPoints % $pointValue) : $customerRemainder;
+        $stmt = $db->prepare('UPDATE customers SET loyalty_points=loyalty_points+?, loyalty_remainder=? WHERE id=?');
+        $stmt->execute([$pointsEarned, $newRemainder, $customerId]);
+      }
+      record_sale_loyalty($db, $transactionCode, $customerId, $orderId, $pointsEarned, $pointsSpent, $carryValue, $customerRemainder, $newRemainder);
+      $db->commit();
+      unset($_SESSION['pos_order_id']);
       pos_shift_log((int)$activeShift['id'], (int)($me['id'] ?? 0), 'checkout');
       $txDiscountValue = 0.0;
       if ($txDiscountAmt > 0) {
@@ -645,6 +661,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
       $cart = [];
       $rewardCart = [];
+      $rewardReservations = [];
       $bypassItems = [];
       $itemDiscounts = [];
       $_SESSION['pos_item_discounts'] = [];
@@ -662,6 +679,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
   }
   $_SESSION['pos_cart'] = $cart;
   $_SESSION['pos_reward_cart'] = $rewardCart;
+  $_SESSION['pos_reward_reservations'] = $rewardReservations;
   $_SESSION['pos_bypass_items'] = $bypassItems;
   redirect(base_url('pos/index.php'));
 }

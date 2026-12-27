@@ -405,7 +405,7 @@ function sale_stock_row_by_id(int $saleId): ?array {
 }
 
 function sale_stock_out_already_applied(int $saleId): bool {
-  $stmt = db()->prepare("SELECT id FROM stock_ledger WHERE ref_table='sales' AND ref_id=? AND trans_type='sale_stock_out' LIMIT 1");
+  $stmt = db()->prepare("SELECT id FROM stock_ledger WHERE ref_table='sales' AND ref_id=? AND trans_type IN ('sale_stock_out','pos_sale','sale_revision_apply') LIMIT 1");
   $stmt->execute([$saleId]);
   return (bool)$stmt->fetch(PDO::FETCH_ASSOC);
 }

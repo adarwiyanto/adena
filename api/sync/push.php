@@ -6,6 +6,7 @@
 require_once __DIR__ . '/../helpers.php';
 require_once __DIR__ . '/../../core/single_branch.php';
 require_once __DIR__ . '/../../core/inventory.php';
+require_once __DIR__ . '/../../core/sale_cancellation.php';
 
 function ensure_pos_customer_sales_columns(PDO $pdo): void {
     try { $pdo->exec("ALTER TABLE sales ADD COLUMN customer_name VARCHAR(150) NULL"); } catch (Throwable $e) {}
@@ -85,6 +86,7 @@ $incomingMovements = (array)($body['cash_movements'] ?? []);
 $incomingTransactions = (array)($body['transactions'] ?? []);
 $branchId = adena_normalize_branch_id($user['branch_id'] ?? ($body['branch_id'] ?? null));
 ensure_inventory_module_schema();
+ensure_sale_cancellation_schema($pdo);
 
 if (count($incomingShifts) === 0 && count($incomingMovements) === 0 && count($incomingTransactions) === 0) {
     api_json([
@@ -249,11 +251,19 @@ try {
             continue;
         }
 
+        $cancelled = $pdo->prepare("SELECT 1 FROM sale_cancellations WHERE offline_uuid=?
+            OR (local_device_id=? AND local_transaction_id=? AND local_device_id<>'' AND local_transaction_id<>'') LIMIT 1");
+        $cancelled->execute([$txUuid, $deviceId, $localTxId]);
+        if ($cancelled->fetchColumn()) {
+            $results['transactions'][$txUuid] = ['status' => 'exists', 'message' => 'Transaksi sudah dibatalkan oleh owner'];
+            $summary['exists']++;
+            continue;
+        }
         $existing = $pdo->prepare("SELECT id FROM sales WHERE offline_uuid = ? LIMIT 1");
         $existing->execute([$txUuid]);
         if ($existing->fetch(PDO::FETCH_ASSOC)) {
-            $rows = $pdo->prepare("SELECT id FROM sales WHERE offline_uuid = ? OR local_transaction_id = ?");
-            $rows->execute([$txUuid, $localTxId]);
+            $rows = $pdo->prepare("SELECT id FROM sales WHERE is_active_revision=1 AND (offline_uuid=? OR (local_device_id=? AND local_transaction_id=? AND local_transaction_id<>''))");
+            $rows->execute([$txUuid, $deviceId, $localTxId]);
             foreach ($rows->fetchAll(PDO::FETCH_ASSOC) as $r) {
                 apply_sale_stock_out_by_sale_id((int)$r['id'], (int)$user['id'], 'Backfill stok penjualan POS Desktop');
             }
@@ -266,7 +276,7 @@ try {
             $dup = $pdo->prepare("SELECT id FROM sales WHERE local_device_id = ? AND local_transaction_id = ? LIMIT 1");
             $dup->execute([$deviceId, $localTxId]);
             if ($dup->fetch(PDO::FETCH_ASSOC)) {
-                $rows = $pdo->prepare("SELECT id FROM sales WHERE local_device_id = ? AND local_transaction_id = ?");
+                $rows = $pdo->prepare("SELECT id FROM sales WHERE local_device_id = ? AND local_transaction_id = ? AND is_active_revision=1");
                 $rows->execute([$deviceId, $localTxId]);
                 foreach ($rows->fetchAll(PDO::FETCH_ASSOC) as $r) {
                     apply_sale_stock_out_by_sale_id((int)$r['id'], (int)$user['id'], 'Backfill stok penjualan POS Desktop');
@@ -302,13 +312,13 @@ $txCode = trim((string)($tx['transaction_code'] ?? ''));
         $customerName = trim((string)($tx['customer_name'] ?? ''));
         $customerPhone = trim((string)($tx['customer_phone'] ?? ''));
         $customerId = !empty($tx['customer_id']) ? (int)$tx['customer_id'] : null;
-        $syncedCustomerId = pos_customer_sync_upsert($pdo, $customerName, $customerPhone);
-        if (!$customerId && $syncedCustomerId) $customerId = $syncedCustomerId;
         $txDiscAmt = (float)($tx['tx_discount_amount'] ?? 0);
         $txDiscType = (string)($tx['tx_discount_type'] ?? 'fixed');
 
         $firstId = null;
+        $pdo->exec('SAVEPOINT sync_sale');
         try {
+            if (!$customerId) $customerId = pos_customer_sync_upsert($pdo, $customerName, $customerPhone);
             foreach ($items as $idx => $item) {
                 $itemUuid = $idx === 0 ? $txUuid : null;
                 $priceEach = isset($item['price_each']) ? (float)$item['price_each'] : (float)($item['price'] ?? 0);
@@ -363,17 +373,20 @@ $txCode = trim((string)($tx['transaction_code'] ?? ''));
                 apply_sale_stock_out_by_sale_id($newId, (int)$user['id'], 'Penjualan POS Desktop sync');
             }
 
+            $pts = 0;
             if ($customerId && $txDiscAmt >= 0) {
                 $loyaltyVal = (float)setting('loyalty_point_value', '0');
                 if ($loyaltyVal > 0) {
                     $total = (float)($tx['total'] ?? 0);
-                    $pts = (int)floor($total / $loyaltyVal);
+                    $pts = max(0, (int)floor($total / $loyaltyVal));
                     if ($pts > 0) {
                         $pdo->prepare("UPDATE customers SET loyalty_points = loyalty_points + ? WHERE id = ?")
                             ->execute([$pts, $customerId]);
                     }
                 }
             }
+            record_sale_loyalty($pdo, $txCode, $customerId ?: null, null, $pts, 0);
+            $pdo->exec('RELEASE SAVEPOINT sync_sale');
 
             $results['transactions'][$txUuid] = ['status' => 'inserted', 'transaction_code' => $txCode];
             $summary['inserted']++;
@@ -383,6 +396,9 @@ $txCode = trim((string)($tx['transaction_code'] ?? ''));
                 'items_count' => count($items),
             ];
         } catch (Throwable $eTx) {
+            if (!$pdo->inTransaction()) throw $eTx;
+            $pdo->exec('ROLLBACK TO SAVEPOINT sync_sale');
+            $pdo->exec('RELEASE SAVEPOINT sync_sale');
             $results['transactions'][$txUuid] = ['status' => 'failed', 'message' => $eTx->getMessage()];
             $summary['failed']++;
             $debug['insert_results'][$txUuid] = [
@@ -398,7 +414,7 @@ $txCode = trim((string)($tx['transaction_code'] ?? ''));
 
     $pdo->commit();
 } catch (Throwable $e) {
-    $pdo->rollBack();
+    if ($pdo->inTransaction()) $pdo->rollBack();
     $payload = [
         'ok' => false,
         'message' => 'Server error: ' . $e->getMessage(),
