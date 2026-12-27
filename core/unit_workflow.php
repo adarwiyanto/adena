@@ -57,17 +57,55 @@ function selected_unit_row(int $id): ?array {
   try { $st = db()->prepare("SELECT * FROM branches WHERE id=? LIMIT 1"); $st->execute([$id]); $r = $st->fetch(PDO::FETCH_ASSOC); return $r ?: null; } catch (Throwable $e) { return null; }
 }
 
-function unit_dashboard_metrics(int $unitId, string $type): array {
+function unit_dashboard_metrics(int $unitId, string $type, ?array $selected = null): array {
+  require_once __DIR__ . '/revenue_periods.php';
   ensure_unit_workflow_schema();
   $out = ['today_sales'=>0,'month_sales'=>0,'today_tx'=>0,'month_tx'=>0,'open_shift'=>null,'stock_low'=>0,'dead_stock'=>[],'payment'=>[],'transfer_pending'=>0,'production_month'=>0,'transfer_month'=>0,'legacy_sales'=>0];
-  try {
-    $st=db()->prepare("SELECT COALESCE(SUM(total),0) total, COUNT(DISTINCT COALESCE(transaction_group_uuid, transaction_code, id)) tx FROM sales WHERE branch_id=? AND DATE(sold_at)=CURDATE() AND include_in_sales_report=1 AND (return_reason IS NULL OR return_reason='')"); $st->execute([$unitId]); $r=$st->fetch(PDO::FETCH_ASSOC)?:[]; $out['today_sales']=(float)($r['total']??0); $out['today_tx']=(int)($r['tx']??0);
-  } catch(Throwable $e) {}
-  try {
-    $st=db()->prepare("SELECT COALESCE(SUM(total),0) total, COUNT(DISTINCT COALESCE(transaction_group_uuid, transaction_code, id)) tx FROM sales WHERE branch_id=? AND sold_at>=DATE_FORMAT(CURDATE(),'%Y-%m-01') AND include_in_sales_report=1 AND (return_reason IS NULL OR return_reason='')"); $st->execute([$unitId]); $r=$st->fetch(PDO::FETCH_ASSOC)?:[]; $out['month_sales']=(float)($r['total']??0); $out['month_tx']=(int)($r['tx']??0);
-  } catch(Throwable $e) {}
+  $clock = adena_revenue_now();
+  $today = adena_revenue_period('today', null, null, $clock);
+  $month = adena_revenue_period('current_month', null, null, $clock);
+  $selected ??= $today;
+  $zone = new DateTimeZone('+07:00');
+  $summary = static function (array $period) use ($unitId, $zone): array {
+    static $summaries = [];
+    $params = adena_revenue_sql_bounds($period, $zone);
+    $key = implode('/', $params);
+    if (isset($summaries[$key])) return $summaries[$key];
+    try {
+      adena_revenue_wib_session(db());
+      $st = db()->prepare("SELECT COALESCE(SUM(total),0) total,
+        COUNT(DISTINCT COALESCE(transaction_group_uuid, transaction_code, id)) tx
+        FROM sales WHERE branch_id=? AND sold_at>=? AND sold_at<? AND include_in_sales_report=1
+        AND (return_reason IS NULL OR return_reason='')");
+      $st->execute([$unitId, ...$params]);
+      $row = $st->fetch(PDO::FETCH_ASSOC);
+      return $summaries[$key] = ['total'=>(float)$row['total'], 'tx'=>(int)$row['tx'], 'status'=>'ok'];
+    } catch (Throwable $e) {
+      error_log('Adena branch revenue: '.$e->getMessage());
+      return $summaries[$key] = ['total'=>0.0, 'tx'=>0, 'status'=>'error'];
+    }
+  };
+  $todaySummary = $summary($today);
+  $monthSummary = $summary($month);
+  $out['today_sales'] = $todaySummary['total'];
+  $out['today_tx'] = $todaySummary['tx'];
+  $out['month_sales'] = $monthSummary['total'];
+  $out['month_tx'] = $monthSummary['tx'];
+  $out['month_status'] = $monthSummary['status'];
+  $out['period_sales'] = $summary($selected);
   try { $st=db()->prepare("SELECT * FROM pos_shifts WHERE branch_id=? AND status='open' ORDER BY id DESC LIMIT 1"); $st->execute([$unitId]); $out['open_shift']=$st->fetch(PDO::FETCH_ASSOC)?:null; } catch(Throwable $e) {}
-  try { $st=db()->prepare("SELECT payment_method, COALESCE(payment_bank,payment_channel_name,'') bank, COALESCE(SUM(total),0) total FROM sales WHERE branch_id=? AND DATE(sold_at)=CURDATE() AND include_in_sales_report=1 GROUP BY payment_method, bank ORDER BY total DESC"); $st->execute([$unitId]); $out['payment']=$st->fetchAll(PDO::FETCH_ASSOC)?:[]; } catch(Throwable $e) {}
+  try {
+    adena_revenue_wib_session(db());
+    $st = db()->prepare("SELECT payment_method, COALESCE(payment_bank,payment_channel_name,'') bank,
+      COALESCE(SUM(total),0) total FROM sales WHERE branch_id=? AND sold_at>=? AND sold_at<?
+      AND include_in_sales_report=1 GROUP BY payment_method, bank ORDER BY total DESC");
+    $st->execute([$unitId, ...adena_revenue_sql_bounds($selected, $zone)]);
+    $out['payment'] = $st->fetchAll(PDO::FETCH_ASSOC);
+    $out['payment_status'] = 'ok';
+  } catch (Throwable $e) {
+    error_log('Adena branch payment breakdown: '.$e->getMessage());
+    $out['payment_status'] = 'error';
+  }
   try { $st=db()->prepare("SELECT COUNT(*) c FROM stock_transfers WHERE to_location_id=? AND status IN ('sent','draft')"); $st->execute([$unitId]); $out['transfer_pending']=(int)($st->fetch(PDO::FETCH_ASSOC)['c']??0); } catch(Throwable $e) {}
   try { $st=db()->prepare("SELECT COALESCE(SUM(qty_to_produce),0) q FROM production_headers WHERE branch_id=? AND status='posted' AND production_date>=DATE_FORMAT(CURDATE(),'%Y-%m-01')"); $st->execute([$unitId]); $out['production_month']=(float)($st->fetch(PDO::FETCH_ASSOC)['q']??0); } catch(Throwable $e) {}
   try { $st=db()->prepare("SELECT COUNT(*) c FROM stock_transfers WHERE from_location_id=? AND created_at>=DATE_FORMAT(CURDATE(),'%Y-%m-01')"); $st->execute([$unitId]); $out['transfer_month']=(int)($st->fetch(PDO::FETCH_ASSOC)['c']??0); } catch(Throwable $e) {}

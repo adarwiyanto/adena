@@ -6,7 +6,9 @@ require_once __DIR__ . '/../core/auth.php';
 require_once __DIR__ . '/../core/rbac.php';
 require_once __DIR__ . '/../core/dashboard_charts.php';
 
-date_default_timezone_set('Asia/Jakarta');
+require_once __DIR__ . '/../core/revenue_report_scope.php';
+
+date_default_timezone_set(ADENA_REVENUE_TIMEZONE);
 
 start_secure_session();
 require_login();
@@ -19,64 +21,38 @@ ensure_rbac_schema();
 $u = require_menu_access('dashboard', 'view');
 $role = $u['role'] ?? '';
 
+$clock = adena_revenue_now();
+$today = $clock->setTime(0, 0);
 $range = $_GET['range'] ?? 'today';
-$rangeStart = null;
-$rangeEnd = null;
-$rangeLabel = '';
-
-$today = new DateTimeImmutable('today');
-switch ($range) {
-  case 'yesterday':
-    $rangeStart = $today->modify('-1 day');
-    $rangeEnd = $today;
-    $rangeLabel = 'Kemarin';
-    break;
-  case 'last7':
-    $rangeStart = $today->modify('-6 days');
-    $rangeEnd = $today->modify('+1 day');
-    $rangeLabel = '7 Hari Terakhir';
-    break;
-  case 'this_month':
-    $rangeStart = $today->modify('first day of this month');
-    $rangeEnd = $rangeStart->modify('+1 month');
-    $rangeLabel = 'Bulan Ini';
-    break;
-  case 'last_month':
-    $rangeStart = $today->modify('first day of last month');
-    $rangeEnd = $rangeStart->modify('+1 month');
-    $rangeLabel = 'Bulan Lalu';
-    break;
-  case 'custom':
-    $startInput = $_GET['start'] ?? '';
-    $endInput = $_GET['end'] ?? '';
-    if ($startInput && $endInput) {
-      $rangeStart = new DateTimeImmutable($startInput);
-      $rangeEnd = (new DateTimeImmutable($endInput))->modify('+1 day');
-      $rangeLabel = 'Custom';
-    } else {
-      $rangeStart = $today;
-      $rangeEnd = $today->modify('+1 day');
-      $rangeLabel = 'Hari Ini';
-      $range = 'today';
-    }
-    break;
-  case 'today':
-  default:
-    $rangeStart = $today;
-    $rangeEnd = $today->modify('+1 day');
-    $rangeLabel = 'Hari Ini';
-    $range = 'today';
-    break;
+$rangeOptions = [
+  'today'=>'Hari Ini', 'yesterday'=>'Kemarin', 'two_days_ago'=>'Dua Hari Lalu',
+  'last7'=>'7 Hari Terakhir', 'this_month'=>'Bulan Ini', 'last_month'=>'Bulan Lalu', 'custom'=>'Custom',
+];
+if (!is_string($range) || !isset($rangeOptions[$range])) $range = 'today';
+try {
+  $resolved = adena_revenue_period($range, $_GET['start'] ?? null, $_GET['end'] ?? null, $clock);
+  $branchScope = adena_revenue_report_scope($u, $_GET['branch_id'] ?? null);
+} catch (InvalidArgumentException $e) {
+  http_response_code(422);
+  exit(e($e->getMessage()));
+} catch (DomainException $e) {
+  http_response_code(403);
+  exit(e($e->getMessage()));
 }
-
-$rangeStartStr = $rangeStart->format('Y-m-d H:i:s');
-$rangeEndStr = $rangeEnd->format('Y-m-d H:i:s');
-$hourlyPayload = dashboard_hourly_payload([
-  'range' => 'today',
-]);
-$weekdayPayload = dashboard_weekday_payload([
-  'range' => 'weekly',
-]);
+adena_revenue_wib_session(db());
+$rangeStart = $resolved['start'];
+$rangeEnd = $resolved['end'];
+$rangeLabel = $resolved['label'];
+[$rangeStartStr, $rangeEndStr] = adena_revenue_sql_bounds($resolved, new DateTimeZone('+07:00'));
+$defaultBranchId = max(1, (int)setting('active_branch_id', '1'));
+$salesBranchSql = adena_revenue_branch_sql($branchScope, 'branch_id', $defaultBranchId);
+$aliasedBranchSql = adena_revenue_branch_sql($branchScope, 's.branch_id', $defaultBranchId);
+$chartParams = [
+  'range'=>$range, 'start'=>$rangeStart->format('Y-m-d'), 'end'=>$rangeEnd->modify('-1 day')->format('Y-m-d'),
+  'branch_sql'=>$salesBranchSql, 'clock'=>$clock,
+];
+$hourlyPayload = dashboard_hourly_payload($chartParams);
+$weekdayPayload = dashboard_weekday_payload($chartParams);
 
 $stats = [
   'products' => (int)db()->query("SELECT COUNT(*) c FROM products")->fetch()['c'],
@@ -86,14 +62,22 @@ $stats = [
   'avg_transaction' => 0.0,
 ];
 
-$stmt = db()->prepare("
-  SELECT COUNT(DISTINCT COALESCE(NULLIF(transaction_code, ''), CONCAT('LEGACY-', id))) c,
-         COALESCE(SUM(total),0) s
-  FROM sales
-  WHERE sold_at >= ? AND sold_at < ? AND return_reason IS NULL AND is_active_revision=1
-");
-$stmt->execute([$rangeStartStr, $rangeEndStr]);
-$statsRange = $stmt->fetch();
+$salesSummary = static function (string $start, string $end) use ($salesBranchSql): array {
+  static $summaries = [];
+  $key = $start . '/' . $end;
+  if (!isset($summaries[$key])) {
+    $stmt = db()->prepare("
+      SELECT COUNT(DISTINCT COALESCE(NULLIF(transaction_code, ''), CONCAT('LEGACY-', id))) c,
+             COALESCE(SUM(total),0) s
+      FROM sales
+      WHERE sold_at >= ? AND sold_at < ? AND return_reason IS NULL AND is_active_revision=1 $salesBranchSql
+    ");
+    $stmt->execute([$start, $end]);
+    $summaries[$key] = $stmt->fetch();
+  }
+  return $summaries[$key];
+};
+$statsRange = $salesSummary($rangeStartStr, $rangeEndStr);
 $stats['sales'] = (int)($statsRange['c'] ?? 0);
 $stats['revenue'] = (float)($statsRange['s'] ?? 0);
 $stats['avg_transaction'] = $stats['sales'] > 0 ? ($stats['revenue'] / $stats['sales']) : 0.0;
@@ -103,7 +87,7 @@ $stmt = db()->prepare("
   FROM sales
   WHERE COALESCE(returned_at, sold_at) >= ?
     AND COALESCE(returned_at, sold_at) < ?
-    AND return_reason IS NOT NULL
+    AND return_reason IS NOT NULL $salesBranchSql
 ");
 $stmt->execute([$rangeStartStr, $rangeEndStr]);
 $stats['returns'] = (int)($stmt->fetch()['c'] ?? 0);
@@ -111,7 +95,7 @@ $stats['returns'] = (int)($stmt->fetch()['c'] ?? 0);
 $stmt = db()->prepare("
   SELECT payment_method, COUNT(DISTINCT COALESCE(NULLIF(transaction_code, ''), CONCAT('LEGACY-', id))) c, COALESCE(SUM(total),0) s
   FROM sales
-  WHERE sold_at >= ? AND sold_at < ? AND return_reason IS NULL AND is_active_revision=1
+  WHERE sold_at >= ? AND sold_at < ? AND return_reason IS NULL AND is_active_revision=1 $salesBranchSql
   GROUP BY payment_method
   ORDER BY s DESC
 ");
@@ -122,6 +106,7 @@ $stmt = db()->prepare("
   SELECT s.*, p.name product_name
   FROM sales s
   JOIN products p ON p.id = s.product_id
+  WHERE 1=1 $aliasedBranchSql
   ORDER BY s.sold_at DESC
   LIMIT 10
 ");
@@ -142,20 +127,14 @@ $todayStartStr = $todayStart->format('Y-m-d H:i:s');
 $todayEndStr = $todayEnd->format('Y-m-d H:i:s');
 
 if ($role === 'admin') {
-  $stmt = db()->prepare("
-    SELECT COUNT(DISTINCT COALESCE(NULLIF(transaction_code, ''), CONCAT('LEGACY-', id))) c, COALESCE(SUM(total),0) s
-    FROM sales
-    WHERE sold_at >= ? AND sold_at < ? AND return_reason IS NULL AND is_active_revision=1
-  ");
-  $stmt->execute([$todayStartStr, $todayEndStr]);
-  $row = $stmt->fetch();
+  $row = $salesSummary($todayStartStr, $todayEndStr);
 
   $stmt = db()->prepare("
     SELECT COUNT(DISTINCT COALESCE(NULLIF(transaction_code, ''), CONCAT('LEGACY-', id))) c
     FROM sales
     WHERE COALESCE(returned_at, sold_at) >= ?
       AND COALESCE(returned_at, sold_at) < ?
-      AND return_reason IS NOT NULL
+      AND return_reason IS NOT NULL $salesBranchSql
   ");
   $stmt->execute([$todayStartStr, $todayEndStr]);
   $returnsToday = (int)($stmt->fetch()['c'] ?? 0);
@@ -167,7 +146,7 @@ if ($role === 'admin') {
       AND sold_at < ?
       AND return_reason IS NULL AND is_active_revision=1
       AND payment_method != 'cash'
-      AND payment_proof_path IS NULL
+      AND payment_proof_path IS NULL $salesBranchSql
   ");
   $stmt->execute([$rangeStartStr, $rangeEndStr]);
   $attention = (int)($stmt->fetch()['c'] ?? 0);
@@ -183,7 +162,7 @@ if ($role === 'admin') {
     SELECT s.*, p.name product_name
     FROM sales s
     JOIN products p ON p.id = s.product_id
-    WHERE s.return_reason IS NOT NULL
+    WHERE s.return_reason IS NOT NULL $aliasedBranchSql
     ORDER BY COALESCE(s.returned_at, s.sold_at) DESC
     LIMIT 5
   ");
@@ -202,26 +181,16 @@ if ($role === 'owner') {
   $lastMonthStartStr = $lastMonthStart->format('Y-m-d H:i:s');
   $lastMonthEndStr = $lastMonthEnd->format('Y-m-d H:i:s');
 
-  $stmt = db()->prepare("
-    SELECT COUNT(DISTINCT COALESCE(NULLIF(transaction_code, ''), CONCAT('LEGACY-', id))) c, COALESCE(SUM(total),0) s
-    FROM sales
-    WHERE sold_at >= ? AND sold_at < ? AND return_reason IS NULL AND is_active_revision=1
-  ");
-  $stmt->execute([$todayStartStr, $todayEndStr]);
-  $todayRow = $stmt->fetch();
-
-  $stmt->execute([$monthStartStr, $monthEndStr]);
-  $monthRow = $stmt->fetch();
-
-  $stmt->execute([$lastMonthStartStr, $lastMonthEndStr]);
-  $lastMonthRow = $stmt->fetch();
+  $todayRow = $salesSummary($todayStartStr, $todayEndStr);
+  $monthRow = $salesSummary($monthStartStr, $monthEndStr);
+  $lastMonthRow = $salesSummary($lastMonthStartStr, $lastMonthEndStr);
 
   $stmt = db()->prepare("
     SELECT COUNT(DISTINCT COALESCE(NULLIF(transaction_code, ''), CONCAT('LEGACY-', id))) c
     FROM sales
     WHERE COALESCE(returned_at, sold_at) >= ?
       AND COALESCE(returned_at, sold_at) < ?
-      AND return_reason IS NOT NULL
+      AND return_reason IS NOT NULL $salesBranchSql
   ");
   $stmt->execute([$monthStartStr, $monthEndStr]);
   $returnsMonth = (int)($stmt->fetch()['c'] ?? 0);
@@ -229,7 +198,7 @@ if ($role === 'owner') {
   $stmt = db()->prepare("
     SELECT payment_method, COUNT(DISTINCT COALESCE(NULLIF(transaction_code, ''), CONCAT('LEGACY-', id))) c, COALESCE(SUM(total),0) s
     FROM sales
-    WHERE sold_at >= ? AND sold_at < ? AND return_reason IS NULL AND is_active_revision=1
+    WHERE sold_at >= ? AND sold_at < ? AND return_reason IS NULL AND is_active_revision=1 $salesBranchSql
     GROUP BY payment_method
     ORDER BY s DESC
   ");
@@ -245,14 +214,14 @@ if ($role === 'owner') {
     'returns_month' => $returnsMonth,
   ];
 
-  $trendStart = $today->modify('-6 days');
-  $trendStartStr = $trendStart->format('Y-m-d H:i:s');
-  $trendEndStr = $todayEndStr;
+  $trendStart = $rangeStart;
+  $trendStartStr = $rangeStartStr;
+  $trendEndStr = $rangeEndStr;
 
   $stmt = db()->prepare("
     SELECT DATE(sold_at) d, COALESCE(SUM(total),0) s
     FROM sales
-    WHERE sold_at >= ? AND sold_at < ? AND return_reason IS NULL AND is_active_revision=1
+    WHERE sold_at >= ? AND sold_at < ? AND return_reason IS NULL AND is_active_revision=1 $salesBranchSql
     GROUP BY DATE(sold_at)
     ORDER BY d ASC
   ");
@@ -262,21 +231,20 @@ if ($role === 'owner') {
   foreach ($trendRowsRaw as $row) {
     $trendMap[$row['d']] = (float)$row['s'];
   }
-  $trendRows = [];
-  for ($i = 0; $i < 7; $i++) {
-    $day = $trendStart->modify('+' . $i . ' days');
-    $key = $day->format('Y-m-d');
-    $trendRows[] = [
-      'date' => $key,
-      'amount' => $trendMap[$key] ?? 0,
-    ];
+  if ($resolved['days'] <= 31) {
+    for ($day = $trendStart; $day < $rangeEnd; $day = $day->modify('+1 day')) {
+      $key = $day->format('Y-m-d');
+      $trendRows[] = ['date'=>$key, 'amount'=>$trendMap[$key] ?? 0];
+    }
+  } else {
+    foreach ($trendMap as $date => $amount) $trendRows[] = ['date'=>$date, 'amount'=>$amount];
   }
 
   $stmt = db()->prepare("
     SELECT p.name, SUM(s.qty) qty, COALESCE(SUM(s.total),0) omzet
     FROM sales s
     JOIN products p ON p.id = s.product_id
-    WHERE s.sold_at >= ? AND s.sold_at < ? AND s.return_reason IS NULL AND is_active_revision=1
+    WHERE s.sold_at >= ? AND s.sold_at < ? AND s.return_reason IS NULL AND is_active_revision=1 $aliasedBranchSql
     GROUP BY s.product_id
     ORDER BY qty DESC
     LIMIT 5
@@ -295,7 +263,7 @@ if ($role === 'owner') {
       ON s.product_id = p.id
       AND s.return_reason IS NULL AND is_active_revision=1
       AND s.sold_at >= ?
-      AND s.sold_at < ?
+      AND s.sold_at < ? $aliasedBranchSql
     WHERE s.id IS NULL
     ORDER BY p.name ASC
     LIMIT 5
@@ -311,7 +279,7 @@ if ($role === 'owner') {
         ON s.product_id = p.id
         AND s.return_reason IS NULL AND is_active_revision=1
         AND s.sold_at >= ?
-        AND s.sold_at < ?
+        AND s.sold_at < ? $aliasedBranchSql
       GROUP BY p.id
       ORDER BY qty ASC, p.name ASC
       LIMIT 5
@@ -323,7 +291,8 @@ if ($role === 'owner') {
 
 function format_rupiah($amount)
 {
-  return 'Rp ' . format_number_id((float)$amount);
+  $amount = (float)$amount;
+  return 'Rp' . format_number_id($amount, floor($amount) === $amount ? 0 : 2);
 }
 ?>
 <!doctype html>
@@ -514,22 +483,28 @@ function format_rupiah($amount)
             <div class="row">
               <label>Periode</label>
               <select name="range" id="sales-range" data-dashboard-range>
-                <option value="today" <?php echo $range === 'today' ? 'selected' : ''; ?>>Hari ini</option>
-                <option value="yesterday" <?php echo $range === 'yesterday' ? 'selected' : ''; ?>>Kemarin</option>
-                <option value="last7" <?php echo $range === 'last7' ? 'selected' : ''; ?>>7 hari terakhir</option>
-                <option value="this_month" <?php echo $range === 'this_month' ? 'selected' : ''; ?>>Bulan ini</option>
-                <option value="last_month" <?php echo $range === 'last_month' ? 'selected' : ''; ?>>Bulan lalu</option>
-                <option value="custom" <?php echo $range === 'custom' ? 'selected' : ''; ?>>Custom</option>
+                  <?php foreach ($rangeOptions as $key => $label): ?>
+                    <option value="<?=e($key)?>" <?=$range === $key ? 'selected' : ''?>><?=e($label)?></option>
+                  <?php endforeach; ?>
+                </select>
+            </div>
+            <div class="row">
+              <label for="dashboard-branch">Cabang</label>
+              <select name="branch_id" id="dashboard-branch">
+                <option value="">Semua cabang yang dapat diakses</option>
+                <?php foreach ($branchScope['branches'] as $id => $name): ?>
+                  <option value="<?=e((string)$id)?>" <?=$branchScope['selected'] === $id ? 'selected' : ''?>><?=e($name)?></option>
+                <?php endforeach; ?>
               </select>
             </div>
             <div class="dashboard-custom-range" id="custom-range" <?php echo $range === 'custom' ? '' : 'hidden'; ?>>
               <div class="row">
                 <label for="start">Mulai</label>
-                <input type="date" name="start" id="start" data-dashboard-start value="<?php echo e($_GET['start'] ?? $today->format('Y-m-d')); ?>">
+                <input type="date" name="start" id="start" data-dashboard-start value="<?php echo e($chartParams['start']); ?>">
               </div>
               <div class="row">
                 <label for="end">Sampai</label>
-                <input type="date" name="end" id="end" data-dashboard-end value="<?php echo e($_GET['end'] ?? $today->format('Y-m-d')); ?>">
+                <input type="date" name="end" id="end" data-dashboard-end value="<?php echo e($chartParams['end']); ?>">
               </div>
             </div>
             <button class="btn" type="submit">Terapkan</button>
@@ -564,17 +539,14 @@ function format_rupiah($amount)
               <form class="chart-filter-form" data-chart-filter="hourly" data-chart-type="hourly">
                 <div class="row">
                   <select name="range" data-chart-range>
-                    <option value="today" selected>Hari ini</option>
-                    <option value="yesterday">Kemarin</option>
-                    <option value="last7">7 hari terakhir</option>
-                    <option value="this_month">Bulan ini</option>
-                    <option value="last_month">Bulan lalu</option>
-                    <option value="custom">Custom</option>
-                  </select>
+                  <?php foreach ($rangeOptions + ['weekly'=>'Weekly', 'monthly'=>'Monthly', 'yoy'=>'YoY', 'all_time'=>'All time'] as $key => $label): ?>
+                    <option value="<?=e($key)?>" <?=$range === $key ? 'selected' : ''?>><?=e($label)?></option>
+                  <?php endforeach; ?>
+                </select>
                 </div>
-                <div class="chart-custom-range" data-chart-custom-range hidden>
-                  <input type="date" name="start" data-chart-start value="<?php echo e($today->format('Y-m-d')); ?>">
-                  <input type="date" name="end" data-chart-end value="<?php echo e($today->format('Y-m-d')); ?>">
+                <div class="chart-custom-range" data-chart-custom-range <?=$range === 'custom' ? '' : 'hidden'?>>
+                  <input type="date" name="start" data-chart-start value="<?=e($chartParams['start'])?>">
+                  <input type="date" name="end" data-chart-end value="<?=e($chartParams['end'])?>">
                 </div>
               </form>
             </div>
@@ -600,16 +572,14 @@ function format_rupiah($amount)
               <form class="chart-filter-form" data-chart-filter="weekday" data-chart-type="weekday">
                 <div class="row">
                   <select name="range" data-chart-range>
-                    <option value="weekly" selected>Weekly</option>
-                    <option value="monthly">Monthly</option>
-                    <option value="yoy">YoY</option>
-                    <option value="all_time">All time</option>
-                    <option value="custom">Custom</option>
-                  </select>
+                  <?php foreach ($rangeOptions + ['weekly'=>'Weekly', 'monthly'=>'Monthly', 'yoy'=>'YoY', 'all_time'=>'All time'] as $key => $label): ?>
+                    <option value="<?=e($key)?>" <?=$range === $key ? 'selected' : ''?>><?=e($label)?></option>
+                  <?php endforeach; ?>
+                </select>
                 </div>
-                <div class="chart-custom-range" data-chart-custom-range hidden>
-                  <input type="date" name="start" data-chart-start value="<?php echo e($today->format('Y-m-d')); ?>">
-                  <input type="date" name="end" data-chart-end value="<?php echo e($today->format('Y-m-d')); ?>">
+                <div class="chart-custom-range" data-chart-custom-range <?=$range === 'custom' ? '' : 'hidden'?>>
+                  <input type="date" name="start" data-chart-start value="<?=e($chartParams['start'])?>">
+                  <input type="date" name="end" data-chart-end value="<?=e($chartParams['end'])?>">
                 </div>
               </form>
             </div>
@@ -685,7 +655,7 @@ function format_rupiah($amount)
 
           <div class="grid cols-2" style="margin-top:16px">
             <div class="card">
-              <h3 style="margin-top:0">Omzet per Hari (7 hari terakhir)</h3>
+              <h3 style="margin-top:0">Omzet per Hari</h3>
               <table>
                 <thead>
                   <tr>
@@ -694,6 +664,7 @@ function format_rupiah($amount)
                   </tr>
                 </thead>
                 <tbody>
+                  <?php if (!$trendRows): ?><tr><td colspan="2">Tidak ada transaksi · Rp0</td></tr><?php endif; ?>
                   <?php foreach ($trendRows as $row): ?>
                     <tr>
                       <td><?php echo e($row['date']); ?></td>
@@ -978,6 +949,7 @@ function format_rupiah($amount)
       syncMainKpiCustomRange();
     }
 
+    const chartRequests = new WeakMap();
     async function updateSingleChart(form) {
       if (!form) return;
       const chart = form.getAttribute('data-chart-type') || 'hourly';
@@ -987,37 +959,51 @@ function format_rupiah($amount)
       const end = form.querySelector('[data-chart-end]');
       const range = rangeSelect ? rangeSelect.value : 'today';
       if (customWrap) customWrap.hidden = range !== 'custom';
-      if (range === 'custom' && (!start?.value || !end?.value)) return;
+      chartRequests.get(form)?.abort();
+      const target = chart === 'weekday' ? document.querySelector('[data-weekday-chart]') : document.querySelector('[data-hourly-chart]');
+      const label = document.querySelector(`[data-${chart}-chart-label]`);
+      const days = document.querySelector(`[data-${chart}-chart-days]`);
+      if (range === 'custom' && (!start?.value || !end?.value)) {
+        if (target) target.replaceChildren();
+        if (target) target.removeAttribute('aria-busy');
+        if (label) label.textContent = 'Isi kedua tanggal';
+        if (days) days.textContent = '0';
+        return;
+      }
+
+      const request = new AbortController();
+      chartRequests.set(form, request);
 
       const params = new URLSearchParams({ chart, range });
+      const branchId = <?=json_encode($branchScope['selected'])?>;
+      if (branchId !== null) params.set('branch_id', branchId);
       if (range === 'custom') {
         params.set('start', start.value);
         params.set('end', end.value);
       }
 
-      const target = chart === 'weekday' ? document.querySelector('[data-weekday-chart]') : document.querySelector('[data-hourly-chart]');
       if (target) target.setAttribute('aria-busy', 'true');
       try {
-        const response = await fetch(`<?php echo e(base_url('admin/dashboard_chart_data.php')); ?>?${params.toString()}`, { headers: { 'Accept': 'application/json' } });
+        const response = await fetch(`<?php echo e(base_url('admin/dashboard_chart_data.php')); ?>?${params.toString()}`, { headers: { 'Accept': 'application/json' }, signal: request.signal });
         if (!response.ok) throw new Error('Gagal mengambil data grafik');
         const data = await response.json();
+        if (chartRequests.get(form) !== request || request.signal.aborted) return;
         if (chart === 'weekday') {
           renderVisitChart(target, data.weekday, data.max_weekday, 'avg');
-          const label = document.querySelector('[data-weekday-chart-label]');
-          const days = document.querySelector('[data-weekday-chart-days]');
           if (label) label.textContent = data.label || '';
           if (days) days.textContent = data.days || '1';
         } else {
           renderVisitChart(target, data.hourly, data.max_hourly, 'avg');
-          const label = document.querySelector('[data-hourly-chart-label]');
-          const days = document.querySelector('[data-hourly-chart-days]');
           if (label) label.textContent = data.label || '';
           if (days) days.textContent = data.days || '1';
         }
       } catch (err) {
-        console.error(err);
+        if (request.signal.aborted || chartRequests.get(form) !== request) return;
+        if (target) target.replaceChildren();
+        if (label) label.textContent = 'Data grafik tidak tersedia';
+        if (days) days.textContent = '0';
       } finally {
-        if (target) target.removeAttribute('aria-busy');
+        if (chartRequests.get(form) === request && target) target.removeAttribute('aria-busy');
       }
     }
 

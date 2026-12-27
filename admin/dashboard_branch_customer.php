@@ -10,19 +10,16 @@ $dashboardPeakDayByBranch = [];
 $dashboardPeakHourByBranch = [];
 $dashboardDeadStockByBranch = [];
 $dashboardSlowMovingByBranch = [];
-$defaultBranchId = (int)setting('active_branch_id', '1');
-if ($defaultBranchId <= 0) $defaultBranchId = 1;
 $prevStart = $rangeStart->modify('-' . max(1, (int)$rangeEnd->diff($rangeStart)->days) . ' days');
 $prevEnd = $rangeStart;
 $prevStartStr = $prevStart->format('Y-m-d H:i:s');
 $prevEndStr = $prevEnd->format('Y-m-d H:i:s');
 
-$branchBaseRows = db()->query("SELECT id, branch_name FROM branches WHERE is_active=1 ORDER BY branch_name ASC")->fetchAll();
-foreach ($branchBaseRows as $b) {
-  $bid = (int)$b['id'];
+foreach ($branchScope['branches'] as $bid => $branchName) {
+  if ($branchScope['ids'] !== null && !in_array($bid, $branchScope['ids'], true)) continue;
   $dashboardBranchRows[$bid] = [
     'branch_id' => $bid,
-    'branch_name' => (string)$b['branch_name'],
+    'branch_name' => (string)$branchName,
     'tx_count' => 0,
     'revenue' => 0.0,
     'avg_ticket' => 0.0,
@@ -36,7 +33,7 @@ $stmt = db()->prepare("
          COUNT(DISTINCT COALESCE(NULLIF(transaction_code,''), CONCAT('LEGACY-', id))) AS tx_count,
          COALESCE(SUM(total),0) AS revenue
   FROM sales
-  WHERE sold_at >= ? AND sold_at < ? AND return_reason IS NULL AND is_active_revision=1
+  WHERE sold_at >= ? AND sold_at < ? AND return_reason IS NULL AND is_active_revision=1 $salesBranchSql
   GROUP BY COALESCE(branch_id, ?)
 ");
 $stmt->execute([$defaultBranchId, $rangeStartStr, $rangeEndStr, $defaultBranchId]);
@@ -50,7 +47,7 @@ foreach ($stmt->fetchAll() as $row) {
 $stmt = db()->prepare(" 
   SELECT COALESCE(branch_id, ?) AS branch_id, COALESCE(SUM(total),0) AS revenue
   FROM sales
-  WHERE sold_at >= ? AND sold_at < ? AND return_reason IS NULL AND is_active_revision=1
+  WHERE sold_at >= ? AND sold_at < ? AND return_reason IS NULL AND is_active_revision=1 $salesBranchSql
   GROUP BY COALESCE(branch_id, ?)
 ");
 $stmt->execute([$defaultBranchId, $prevStartStr, $prevEndStr, $defaultBranchId]);
@@ -63,9 +60,9 @@ foreach ($stmt->fetchAll() as $row) {
 }
 
 $stmt = db()->prepare(" 
-  SELECT COALESCE(s.branch_id, ?) AS branch_id, p.name, SUM(s.qty) qty, SUM(s.total) omzet
+  SELECT COALESCE(s.branch_id, ?) AS branch_id, p.name, COALESCE(SUM(s.qty),0) qty, COALESCE(SUM(s.total),0) omzet
   FROM sales s JOIN products p ON p.id=s.product_id
-  WHERE s.sold_at >= ? AND s.sold_at < ? AND s.return_reason IS NULL AND s.is_active_revision=1
+  WHERE s.sold_at >= ? AND s.sold_at < ? AND s.return_reason IS NULL AND s.is_active_revision=1 $aliasedBranchSql
   GROUP BY COALESCE(s.branch_id, ?), p.id, p.name
   ORDER BY branch_id ASC, qty DESC, omzet DESC
 ");
@@ -77,9 +74,9 @@ foreach ($stmt->fetchAll() as $row) {
 }
 
 $stmt = db()->prepare(" 
-  SELECT COALESCE(branch_id, ?) AS branch_id, payment_method, COUNT(*) c, SUM(total) s
+  SELECT COALESCE(branch_id, ?) AS branch_id, payment_method, COUNT(*) c, COALESCE(SUM(total),0) s
   FROM sales
-  WHERE sold_at >= ? AND sold_at < ? AND return_reason IS NULL AND is_active_revision=1
+  WHERE sold_at >= ? AND sold_at < ? AND return_reason IS NULL AND is_active_revision=1 $salesBranchSql
   GROUP BY COALESCE(branch_id, ?), payment_method
   ORDER BY branch_id ASC, s DESC
 ");
@@ -93,7 +90,7 @@ foreach ($stmt->fetchAll() as $row) {
 $stmt = db()->prepare(" 
   SELECT COALESCE(branch_id, ?) AS branch_id, DAYNAME(sold_at) dow, COUNT(DISTINCT COALESCE(NULLIF(transaction_code,''), CONCAT('LEGACY-', id))) c
   FROM sales
-  WHERE sold_at >= ? AND sold_at < ? AND return_reason IS NULL AND is_active_revision=1
+  WHERE sold_at >= ? AND sold_at < ? AND return_reason IS NULL AND is_active_revision=1 $salesBranchSql
   GROUP BY COALESCE(branch_id, ?), DAYNAME(sold_at)
 ");
 try {
@@ -107,7 +104,7 @@ try {
 $stmt = db()->prepare(" 
   SELECT COALESCE(branch_id, ?) AS branch_id, HOUR(sold_at) h, COUNT(DISTINCT COALESCE(NULLIF(transaction_code,''), CONCAT('LEGACY-', id))) c
   FROM sales
-  WHERE sold_at >= ? AND sold_at < ? AND return_reason IS NULL AND is_active_revision=1
+  WHERE sold_at >= ? AND sold_at < ? AND return_reason IS NULL AND is_active_revision=1 $salesBranchSql
   GROUP BY COALESCE(branch_id, ?), HOUR(sold_at)
 ");
 try {

@@ -5,44 +5,37 @@ require_once __DIR__ . '/../core/security.php';
 require_once __DIR__ . '/../core/auth.php';
 require_once __DIR__ . '/../core/rbac.php';
 
+require_once __DIR__ . '/../core/revenue_periods.php';
+require_once __DIR__ . '/../core/revenue_report_scope.php';
+
+date_default_timezone_set(ADENA_REVENUE_TIMEZONE);
 start_secure_session();
 require_admin();
 ensure_rbac_schema();
 $me = require_menu_access('rekap_omset', 'view');
 ensure_payment_methods_table();
 
-// --- Periode ---
-$allowed = ['today', 'yesterday', '7days', 'month', 'custom'];
-$period = in_array($_GET['period'] ?? '', $allowed) ? $_GET['period'] : 'today';
-
-$tz = date_default_timezone_get();
-$today = date('Y-m-d');
-
-switch ($period) {
-  case 'yesterday':
-    $dateFrom = date('Y-m-d', strtotime('-1 day'));
-    $dateTo   = $dateFrom;
-    break;
-  case '7days':
-    $dateFrom = date('Y-m-d', strtotime('-6 days'));
-    $dateTo   = $today;
-    break;
-  case 'month':
-    $dateFrom = date('Y-m-01');
-    $dateTo   = $today;
-    break;
-  case 'custom':
-    $dateFrom = preg_match('/^\d{4}-\d{2}-\d{2}$/', $_GET['from'] ?? '') ? $_GET['from'] : $today;
-    $dateTo   = preg_match('/^\d{4}-\d{2}-\d{2}$/', $_GET['to'] ?? '') ? $_GET['to'] : $today;
-    if ($dateTo < $dateFrom) $dateTo = $dateFrom;
-    break;
-  default: // today
-    $dateFrom = $today;
-    $dateTo   = $today;
+$periodOptions = [
+  'today'=>'Hari Ini', 'yesterday'=>'Kemarin', 'two_days_ago'=>'Dua Hari Lalu',
+  '7days'=>'7 Hari', 'month'=>'Bulan Ini', 'last_month'=>'Bulan Lalu', 'custom'=>'Custom',
+];
+$period = $_GET['period'] ?? 'today';
+if (!is_string($period) || !isset($periodOptions[$period])) $period = 'today';
+try {
+  $resolved = adena_revenue_period($period, $_GET['from'] ?? null, $_GET['to'] ?? null);
+  $branchScope = adena_revenue_report_scope($me, $_GET['branch_id'] ?? null);
+} catch (InvalidArgumentException $e) {
+  http_response_code(422);
+  exit(e($e->getMessage()));
+} catch (DomainException $e) {
+  http_response_code(403);
+  exit(e($e->getMessage()));
 }
-
-$tsFrom = $dateFrom . ' 00:00:00';
-$tsTill = $dateTo   . ' 23:59:59';
+adena_revenue_wib_session(db());
+[$tsFrom, $tsTill] = adena_revenue_sql_bounds($resolved, new DateTimeZone('+07:00'));
+$dateFrom = $resolved['start']->format('Y-m-d');
+$dateTo = $resolved['end']->modify('-1 day')->format('Y-m-d');
+$branchSql = adena_revenue_branch_sql($branchScope, 's.branch_id', max(1, (int)setting('active_branch_id', '1')));
 
 // --- Export CSV ---
 $exportCsv = isset($_GET['export']) && $_GET['export'] === 'csv' && has_menu_access($me, 'rekap_omset', 'export');
@@ -53,11 +46,11 @@ $summaryStmt = db()->prepare("
     s.payment_method,
     COALESCE(pm.name, s.payment_method) AS payment_method_name,
     COUNT(DISTINCT s.transaction_code) AS total_transaksi,
-    SUM(s.total) AS total_omset
+    COALESCE(SUM(s.total),0) AS total_omset
   FROM sales s
   LEFT JOIN payment_methods pm ON pm.code = s.payment_method
   WHERE s.is_active_revision = 1
-    AND s.sold_at BETWEEN ? AND ?
+    AND s.sold_at >= ? AND s.sold_at < ? $branchSql
   GROUP BY s.payment_method, pm.name
   ORDER BY total_omset DESC
 ");
@@ -65,10 +58,8 @@ $summaryStmt->execute([$tsFrom, $tsTill]);
 $summaryRows = $summaryStmt->fetchAll(PDO::FETCH_ASSOC);
 
 $grandTotal = 0;
-$grandTx    = 0;
 foreach ($summaryRows as $r) {
   $grandTotal += (float)$r['total_omset'];
-  $grandTx    += (int)$r['total_transaksi'];
 }
 
 // --- Query detail transaksi ---
@@ -79,23 +70,26 @@ $detailStmt = db()->prepare("
     s.payment_method,
     COALESCE(pm.name, s.payment_method) AS payment_method_name,
     s.payment_bank,
-    SUM(s.total) AS total,
+    COALESCE(SUM(s.total),0) AS total,
     u.name AS cashier
   FROM sales s
   LEFT JOIN payment_methods pm ON pm.code = s.payment_method
   LEFT JOIN users u ON u.id = s.created_by
   WHERE s.is_active_revision = 1
-    AND s.sold_at BETWEEN ? AND ?
+    AND s.sold_at >= ? AND s.sold_at < ? $branchSql
   GROUP BY s.transaction_code, s.payment_method, pm.name, s.payment_bank, s.created_by, u.name
   ORDER BY sold_at ASC
 ");
 $detailStmt->execute([$tsFrom, $tsTill]);
 $detailRows = $detailStmt->fetchAll(PDO::FETCH_ASSOC);
+$grandTx = count(array_unique(array_filter(array_column($detailRows, 'transaction_code'), static fn($code) => $code !== null)));
 
 // --- Export CSV ---
 if ($exportCsv) {
   $label = match ($period) {
     'yesterday' => 'kemarin',
+    'two_days_ago' => 'dua_hari_lalu',
+    'last_month' => 'bulan_lalu',
     '7days'     => '7hari',
     'month'     => 'bulanini',
     'custom'    => $dateFrom . '_sd_' . $dateTo,
@@ -142,20 +136,19 @@ if ($exportCsv) {
 }
 
 // --- Label periode ---
-$periodLabel = match ($period) {
-  'yesterday' => 'Kemarin (' . date('d/m/Y', strtotime($dateFrom)) . ')',
-  '7days'     => '7 Hari Terakhir (' . date('d/m/Y', strtotime($dateFrom)) . ' – ' . date('d/m/Y', strtotime($dateTo)) . ')',
-  'month'     => 'Bulan Ini (' . date('F Y', strtotime($dateFrom)) . ')',
-  'custom'    => 'Custom: ' . date('d/m/Y', strtotime($dateFrom)) . ' – ' . date('d/m/Y', strtotime($dateTo)),
-  default     => 'Hari Ini (' . date('d/m/Y') . ')',
-};
+$periodLabel = $resolved['label'] . ' (' . $dateFrom . ($dateTo === $dateFrom ? '' : ' – ' . $dateTo) . ')';
 
 $canExport = has_menu_access($me, 'rekap_omset', 'export');
 $customCss = setting('custom_css', '');
 
 // URL helper untuk filter
+function rekapMoney(float $amount): string {
+  return 'Rp' . format_number_id($amount, floor($amount) === $amount ? 0 : 2);
+}
+
 function rekapUrl(array $params): string {
-  $base = ['period' => 'today'];
+  global $branchScope;
+  $base = ['period'=>'today', 'branch_id'=>$branchScope['selected']];
   $merged = array_merge($base, $params);
   return 'rekap_omset.php?' . http_build_query($merged);
 }
@@ -203,17 +196,32 @@ function rekapUrl(array $params): string {
       </div>
 
       <div class="card no-print" style="margin-bottom:12px">
+        <form method="get">
+          <input type="hidden" name="period" value="<?=e($period)?>">
+          <?php if ($period === 'custom'): ?>
+            <input type="hidden" name="from" value="<?=e($dateFrom)?>">
+            <input type="hidden" name="to" value="<?=e($dateTo)?>">
+          <?php endif; ?>
+          <label for="rekap-branch">Cabang</label>
+          <select id="rekap-branch" name="branch_id">
+            <option value="">Semua cabang yang dapat diakses</option>
+            <?php foreach ($branchScope['branches'] as $id => $name): ?>
+              <option value="<?=e((string)$id)?>" <?=$id === $branchScope['selected'] ? 'selected' : ''?>><?=e($name)?></option>
+            <?php endforeach; ?>
+          </select>
+          <button class="btn" type="submit">Terapkan</button>
+        </form>
         <div class="period-tabs">
-          <a href="<?php echo e(rekapUrl(['period' => 'today'])); ?>" class="<?php echo $period === 'today' ? 'active' : ''; ?>">Hari Ini</a>
-          <a href="<?php echo e(rekapUrl(['period' => 'yesterday'])); ?>" class="<?php echo $period === 'yesterday' ? 'active' : ''; ?>">Kemarin</a>
-          <a href="<?php echo e(rekapUrl(['period' => '7days'])); ?>" class="<?php echo $period === '7days' ? 'active' : ''; ?>">7 Hari</a>
-          <a href="<?php echo e(rekapUrl(['period' => 'month'])); ?>" class="<?php echo $period === 'month' ? 'active' : ''; ?>">Bulan Ini</a>
-          <a href="<?php echo e(rekapUrl(['period' => 'custom', 'from' => $dateFrom, 'to' => $dateTo])); ?>" class="<?php echo $period === 'custom' ? 'active' : ''; ?>">Custom</a>
+          <?php foreach ($periodOptions as $key => $label): ?>
+            <?php $link = ['period'=>$key] + ($key === 'custom' ? ['from'=>$dateFrom, 'to'=>$dateTo] : []); ?>
+            <a href="<?=e(rekapUrl($link))?>" class="<?=$period === $key ? 'active' : ''?>"><?=e($label)?></a>
+          <?php endforeach; ?>
         </div>
 
         <?php if ($period === 'custom'): ?>
         <form method="get" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
           <input type="hidden" name="period" value="custom">
+          <input type="hidden" name="branch_id" value="<?=e((string)$branchScope['selected'])?>">
           <label style="font-size:.875rem">Dari: <input type="date" name="from" value="<?php echo e($dateFrom); ?>" style="padding:4px 8px;border-radius:4px;border:1px solid var(--border,#ccc)"></label>
           <label style="font-size:.875rem">S/d: <input type="date" name="to" value="<?php echo e($dateTo); ?>" style="padding:4px 8px;border-radius:4px;border:1px solid var(--border,#ccc)"></label>
           <button class="btn" type="submit">Tampilkan</button>
@@ -237,7 +245,7 @@ function rekapUrl(array $params): string {
           <?php foreach ($summaryRows as $r): ?>
           <div class="summary-card">
             <div class="label"><?php echo e($r['payment_method_name']); ?></div>
-            <div class="value">Rp <?php echo e(format_number_id((float)$r['total_omset'])); ?></div>
+            <div class="value"><?php echo e(rekapMoney((float)$r['total_omset'])); ?></div>
             <div class="sub"><?php echo (int)$r['total_transaksi']; ?> transaksi</div>
           </div>
           <?php endforeach; ?>
@@ -248,7 +256,7 @@ function rekapUrl(array $params): string {
 
         <div class="summary-card total-card" style="margin-top:4px">
           <div class="label">Total Omset</div>
-          <div class="value">Rp <?php echo e(format_number_id($grandTotal)); ?></div>
+          <div class="value"><?php echo e(rekapMoney($grandTotal)); ?></div>
           <div class="sub"><?php echo $grandTx; ?> transaksi</div>
         </div>
       </div>
@@ -277,15 +285,15 @@ function rekapUrl(array $params): string {
                 <td><?php echo e($r['payment_method_name']); ?></td>
                 <td><?php echo e($r['payment_bank'] ?? '-'); ?></td>
                 <td><?php echo e($r['cashier'] ?? '-'); ?></td>
-                <td style="text-align:right">Rp <?php echo e(format_number_id((float)$r['total'])); ?></td>
+                <td style="text-align:right"><?php echo e(rekapMoney((float)$r['total'])); ?></td>
               </tr>
               <?php endforeach; endif; ?>
             </tbody>
             <?php if (!empty($detailRows)): ?>
             <tfoot>
               <tr>
-                <td colspan="5">Total (<?php echo count($detailRows); ?> transaksi)</td>
-                <td style="text-align:right">Rp <?php echo e(format_number_id($grandTotal)); ?></td>
+                <td colspan="5">Total (<?php echo $grandTx; ?> transaksi)</td>
+                <td style="text-align:right"><?php echo e(rekapMoney($grandTotal)); ?></td>
               </tr>
             </tfoot>
             <?php endif; ?>
