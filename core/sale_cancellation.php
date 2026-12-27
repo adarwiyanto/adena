@@ -1,28 +1,9 @@
 <?php
 require_once __DIR__ . '/inventory.php';
+require_once __DIR__ . '/schema_migrations.php';
 
 function ensure_sale_cancellation_schema(PDO $db): void {
-  $db->exec("CREATE TABLE IF NOT EXISTS sale_loyalty_effects (
-    transaction_code VARCHAR(80) PRIMARY KEY,
-    customer_id BIGINT NULL,
-    order_id BIGINT NULL,
-    points_earned INT NOT NULL DEFAULT 0,
-    points_spent INT NULL,
-    carry_value INT NOT NULL DEFAULT 0,
-    remainder_before INT NULL,
-    remainder_after INT NULL
-  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
-  $db->exec("CREATE TABLE IF NOT EXISTS sale_cancellations (
-    transaction_code VARCHAR(80) PRIMARY KEY,
-    offline_uuid VARCHAR(80) NULL,
-    local_device_id VARCHAR(120) NULL,
-    local_transaction_id VARCHAR(120) NULL,
-    actor_id INT NOT NULL,
-    needs_points_review TINYINT(1) NOT NULL,
-    cancelled_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    KEY idx_cancelled_offline (offline_uuid),
-    KEY idx_cancelled_local (local_device_id, local_transaction_id)
-  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+  adena_require_schema($db, '02a_04_api_support');
 }
 
 function record_sale_loyalty(PDO $db, string $code, ?int $customerId, ?int $orderId, int $earned, ?int $spent, int $carryValue = 0, ?int $before = null, ?int $after = null): void {

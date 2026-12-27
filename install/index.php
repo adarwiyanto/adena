@@ -252,6 +252,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       execute_schema_file($pdoRoot, __DIR__ . '/../db/adena_install_schema.sql');
     }
 
+    require_once __DIR__ . '/../core/schema_migrations.php';
+    adena_run_schema_migrations($pdoRoot);
     seed_minimal_data($pdoRoot, $app_name, $admin_username, $admin_name, $admin_pass1);
 
     $config = [

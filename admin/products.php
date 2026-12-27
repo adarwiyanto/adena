@@ -36,6 +36,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'delet
 }
 
 $products = db()->query("SELECT * FROM products ORDER BY id DESC")->fetchAll();
+$purchaseFactorFormat = [
+  'decimal_separator' => (string)get_number_setting('number_decimal_separator', '.'),
+  'thousand_separator' => (string)get_number_setting('number_thousand_separator', ','),
+  'trim_trailing_zero' => (string)get_number_setting('number_trim_trailing_zero', '0') === '1',
+];
 $canCreateProduct = has_menu_access($u, 'produk', 'create');
 $canEditProduct = has_menu_access($u, 'produk', 'edit');
 $canDeleteProduct = has_menu_access($u, 'produk', 'delete');
@@ -84,7 +89,7 @@ $customCss = setting('custom_css', '');
                 <td><?php echo e((string)($p['product_type'] ?? 'finished_good')); ?></td>
                 <td><?php echo e($p['category'] ?: 'Tanpa kategori'); ?></td>
                 <?php $unitMeta = product_unit_fallback($p); ?>
-                <td>Rp <?php echo e(format_money((float)$p['price'])); ?><br><small><?php echo e($unitMeta['base_unit']); ?> | beli <?php echo e($unitMeta['purchase_unit']); ?> (x<?php echo e(format_number_custom($unitMeta['purchase_to_base_factor'], 2)); ?>)</small></td>
+                <td>Rp <?php echo e(format_money((float)$p['price'])); ?><br><small><?php echo e($unitMeta['base_unit']); ?> | beli <?php echo e($unitMeta['purchase_unit']); ?> (x<?php echo e(format_number_custom($unitMeta['purchase_to_base_factor'], 2, $purchaseFactorFormat)); ?>)</small></td>
                 <td><?php echo !empty($p['allow_bom']) ? 'Aktif' : '-'; ?></td>
                 <td><?php echo !empty($p['show_on_pos'] ?? 1) ? 'Tampil' : '-'; ?></td>
                 <td><?php echo !empty($p['show_on_landing'] ?? 1) ? 'Tampil' : '-'; ?></td>

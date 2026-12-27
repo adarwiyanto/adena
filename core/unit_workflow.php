@@ -2,29 +2,11 @@
 require_once __DIR__ . '/db.php';
 require_once __DIR__ . '/functions.php';
 require_once __DIR__ . '/inventory.php';
+require_once __DIR__ . '/schema_migrations.php';
 
 function ensure_unit_workflow_schema(): void {
-  static $done = false;
-  if ($done) return;
-  $done = true;
-  try { ensure_inventory_module_schema(); } catch (Throwable $e) {}
-  $sqls = [
-    "ALTER TABLE branches ADD COLUMN unit_type ENUM('branch','kitchen') NOT NULL DEFAULT 'branch' AFTER branch_name",
-    "ALTER TABLE branches ADD COLUMN is_kitchen TINYINT(1) NOT NULL DEFAULT 0 AFTER unit_type",
-    "ALTER TABLE branches ADD COLUMN sort_order INT NOT NULL DEFAULT 0 AFTER is_active",
-    "ALTER TABLE branches ADD KEY idx_branches_unit_type (unit_type,is_active)",
-    "ALTER TABLE sales ADD COLUMN sale_source VARCHAR(30) NOT NULL DEFAULT 'branch_pos' AFTER branch_id",
-    "ALTER TABLE sales ADD COLUMN unit_type VARCHAR(30) NULL AFTER sale_source",
-    "ALTER TABLE sales ADD KEY idx_sales_unit_date (branch_id,sale_source,sold_at)",
-    "ALTER TABLE pos_shifts ADD KEY idx_pos_shifts_branch_status (branch_id,status,opened_at)",
-    "ALTER TABLE stock_transfers ADD COLUMN transfer_type VARCHAR(30) NOT NULL DEFAULT 'stock_transfer' AFTER status",
-    "ALTER TABLE stock_transfers ADD KEY idx_transfer_from_to_status (from_location_id,to_location_id,status)",
-    "ALTER TABLE stock_ledger ADD COLUMN location_id INT NULL AFTER branch_id"
-  ];
-  foreach ($sqls as $sql) { try { db()->exec($sql); } catch (Throwable $e) {} }
-  try { db()->exec("UPDATE branches SET unit_type='kitchen', is_kitchen=1 WHERE LOWER(branch_name) LIKE '%dapur%' OR LOWER(branch_name) LIKE '%kitchen%' OR LOWER(branch_code) LIKE '%DAPUR%' OR LOWER(branch_code) LIKE '%KIT%' OR LOWER(branch_code) LIKE '%KITCHEN%'"); } catch (Throwable $e) {}
-  try { db()->exec("UPDATE branches SET unit_type='branch', is_kitchen=0 WHERE unit_type IS NULL OR unit_type='' "); } catch (Throwable $e) {}
-  try { db()->exec("INSERT INTO branches (branch_code, branch_name, unit_type, is_kitchen, is_active) SELECT 'DAPUR','Dapur Utama','kitchen',1,1 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM branches WHERE unit_type='kitchen' OR is_kitchen=1 LIMIT 1)"); } catch (Throwable $e) {}
+  adena_require_schema(db(), '02a_02_unit_workflow');
+  ensure_inventory_module_schema();
 }
 
 function unit_rows(string $type = ''): array {
@@ -66,8 +48,8 @@ function unit_dashboard_metrics(int $unitId, string $type, ?array $selected = nu
   $month = adena_revenue_period('current_month', null, null, $clock);
   $selected ??= $today;
   $zone = new DateTimeZone('+07:00');
-  $summary = static function (array $period) use ($unitId, $zone): array {
-    static $summaries = [];
+  $summaries = [];
+  $summary = static function (array $period) use ($unitId, $zone, &$summaries): array {
     $params = adena_revenue_sql_bounds($period, $zone);
     $key = implode('/', $params);
     if (isset($summaries[$key])) return $summaries[$key];

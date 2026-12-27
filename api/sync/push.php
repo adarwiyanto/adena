@@ -8,15 +8,6 @@ require_once __DIR__ . '/../../core/single_branch.php';
 require_once __DIR__ . '/../../core/inventory.php';
 require_once __DIR__ . '/../../core/sale_cancellation.php';
 
-function ensure_pos_customer_sales_columns(PDO $pdo): void {
-    try { $pdo->exec("ALTER TABLE sales ADD COLUMN customer_name VARCHAR(150) NULL"); } catch (Throwable $e) {}
-    try { $pdo->exec("ALTER TABLE sales ADD COLUMN customer_phone VARCHAR(50) NULL"); } catch (Throwable $e) {}
-    try { $pdo->exec("ALTER TABLE sales ADD COLUMN customer_id BIGINT NULL"); } catch (Throwable $e) {}
-    try { $pdo->exec("ALTER TABLE sales ADD KEY idx_sales_customer_name (customer_name)"); } catch (Throwable $e) {}
-    try { $pdo->exec("ALTER TABLE sales ADD KEY idx_sales_customer_phone (customer_phone)"); } catch (Throwable $e) {}
-    try { $pdo->exec("ALTER TABLE sales ADD KEY idx_sales_customer_id (customer_id)"); } catch (Throwable $e) {}
-}
-
 function pos_customer_sync_upsert(PDO $pdo, string $name, string $phone): ?int {
     $name = trim($name);
     $phone = trim($phone);
@@ -69,16 +60,13 @@ $body = json_decode(file_get_contents('php://input'), true);
 if (!is_array($body)) api_err('Body JSON tidak valid.');
 
 $pdo = db();
-ensure_pos_customer_sales_columns($pdo);
-$safeExec = static function (string $sql) use ($pdo): void {
-    try { $pdo->exec($sql); } catch (Throwable $_) {}
-};
-$safeExec("ALTER TABLE sales ADD COLUMN local_device_id VARCHAR(120) NULL");
-$safeExec("ALTER TABLE sales ADD COLUMN local_transaction_id VARCHAR(120) NULL");
-$safeExec("ALTER TABLE sales ADD COLUMN payment_channel_id BIGINT NULL");
-$safeExec("ALTER TABLE sales ADD COLUMN payment_channel_name VARCHAR(120) NULL");
-$safeExec("ALTER TABLE sales ADD COLUMN guide_id BIGINT NULL");
-$safeExec("ALTER TABLE sales ADD KEY idx_sales_device_local (local_device_id, local_transaction_id)");
+try {
+    adena_require_schema($pdo, '02a_00_inventory');
+    adena_require_schema($pdo, '02a_03_pos_sync');
+    ensure_sale_cancellation_schema($pdo);
+} catch (RuntimeException $error) {
+    api_err($error->getMessage(), 503);
+}
 
 $debugMode = (($_GET['debug'] ?? '0') === '1') || (($_SERVER['HTTP_X_DEBUG_SYNC'] ?? '0') === '1');
 $incomingShifts = (array)($body['shifts'] ?? []);
@@ -86,7 +74,6 @@ $incomingMovements = (array)($body['cash_movements'] ?? []);
 $incomingTransactions = (array)($body['transactions'] ?? []);
 $branchId = adena_normalize_branch_id($user['branch_id'] ?? ($body['branch_id'] ?? null));
 ensure_inventory_module_schema();
-ensure_sale_cancellation_schema($pdo);
 
 if (count($incomingShifts) === 0 && count($incomingMovements) === 0 && count($incomingTransactions) === 0) {
     api_json([

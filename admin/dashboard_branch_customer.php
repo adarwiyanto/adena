@@ -119,30 +119,39 @@ $last30StartStr = (new DateTimeImmutable('today'))->modify('-30 days')->format('
 foreach ($branchBaseRows as $b) {
   $bid = (int)$b['id'];
   $stmt = db()->prepare(" 
-    SELECT p.name, COALESCE(SUM(sl.qty_in-sl.qty_out),0) stock_qty, MAX(s.sold_at) last_sold
-    FROM products p
-    JOIN stock_ledger sl ON sl.product_id=p.id AND sl.branch_id=?
-    LEFT JOIN sales s ON s.product_id=p.id AND COALESCE(s.branch_id, ?)=? AND s.return_reason IS NULL AND s.is_active_revision=1
-    WHERE p.track_stock=1
-    GROUP BY p.id, p.name
-    HAVING stock_qty > 0 AND (last_sold IS NULL OR last_sold < ?)
+    SELECT p.name, ledger.stock_qty, recent.last_sold
+    FROM (
+      SELECT product_id, SUM(qty_in-qty_out) stock_qty
+      FROM stock_ledger WHERE branch_id=? GROUP BY product_id
+      HAVING SUM(qty_in-qty_out)>0
+    ) ledger
+    JOIN products p ON p.id=ledger.product_id
+    LEFT JOIN (
+      SELECT product_id, MAX(sold_at) last_sold
+      FROM sales
+      WHERE (branch_id=? OR (branch_id IS NULL AND ?=?))
+        AND return_reason IS NULL AND is_active_revision=1
+      GROUP BY product_id
+    ) recent ON recent.product_id=p.id
+    WHERE p.track_stock=1 AND (recent.last_sold IS NULL OR recent.last_sold < ?)
     ORDER BY last_sold ASC, stock_qty DESC
     LIMIT 5
   ");
-  $stmt->execute([$bid, $defaultBranchId, $bid, $last30StartStr]);
+  $stmt->execute([$bid, $bid, $defaultBranchId, $bid, $last30StartStr]);
   $dashboardDeadStockByBranch[$bid] = $stmt->fetchAll();
 
   $stmt = db()->prepare(" 
     SELECT p.name, COALESCE(SUM(s.qty),0) qty
     FROM products p
-    LEFT JOIN sales s ON s.product_id=p.id AND COALESCE(s.branch_id, ?)=? AND s.sold_at >= ? AND s.sold_at < ? AND s.return_reason IS NULL AND s.is_active_revision=1
+    JOIN sales s ON s.product_id=p.id AND (s.branch_id=? OR (s.branch_id IS NULL AND ?=?))
+      AND s.sold_at >= ? AND s.sold_at < ? AND s.return_reason IS NULL AND s.is_active_revision=1
     WHERE p.track_stock=1
     GROUP BY p.id, p.name
     HAVING qty > 0 AND qty <= 3
     ORDER BY qty ASC, p.name ASC
     LIMIT 5
   ");
-  $stmt->execute([$defaultBranchId, $bid, $rangeStartStr, $rangeEndStr]);
+  $stmt->execute([$bid, $defaultBranchId, $bid, $rangeStartStr, $rangeEndStr]);
   $dashboardSlowMovingByBranch[$bid] = $stmt->fetchAll();
 }
 
