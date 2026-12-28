@@ -13,7 +13,7 @@ start_secure_session();
 require_admin();
 ensure_rbac_schema();
 $me = require_menu_access('rekap_omset', 'view');
-ensure_payment_methods_table();
+adena_require_schema(db(), '02b_00_report_schema');
 
 $periodOptions = [
   'today'=>'Hari Ini', 'yesterday'=>'Kemarin', 'two_days_ago'=>'Dua Hari Lalu',

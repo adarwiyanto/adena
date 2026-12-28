@@ -4,8 +4,8 @@ require_once __DIR__ . '/../core/functions.php';
 require_once __DIR__ . '/../core/security.php';
 require_once __DIR__ . '/../core/auth.php';
 require_once __DIR__ . '/../core/rbac.php';
-require_once __DIR__ . '/../core/dashboard_charts.php';
 
+require_once __DIR__ . '/../core/revenue_periods.php';
 require_once __DIR__ . '/../core/revenue_report_scope.php';
 
 date_default_timezone_set(ADENA_REVENUE_TIMEZONE);
@@ -13,13 +13,19 @@ date_default_timezone_set(ADENA_REVENUE_TIMEZONE);
 start_secure_session();
 require_login();
 
-$appName = app_config()['app']['name'];
-$storeName = setting('store_name', $appName);
-$storeLogo = setting('store_logo', '');
-$customCss = setting('custom_css', '');
 ensure_rbac_schema();
 $u = require_menu_access('dashboard', 'view');
 $role = $u['role'] ?? '';
+$showBranchPanel = in_array($role, ['owner','admin'], true);
+$isBranchPanel = ($_GET['panel'] ?? null) === 'branch_customer';
+if ($isBranchPanel) {
+  if (!$showBranchPanel) {
+    http_response_code(403);
+    exit;
+  }
+  header('Cache-Control: no-store');
+  header('Content-Type: text/html; charset=utf-8');
+}
 
 $clock = adena_revenue_now();
 $today = $clock->setTime(0, 0);
@@ -47,12 +53,38 @@ $rangeLabel = $resolved['label'];
 $defaultBranchId = max(1, (int)setting('active_branch_id', '1'));
 $salesBranchSql = adena_revenue_branch_sql($branchScope, 'branch_id', $defaultBranchId);
 $aliasedBranchSql = adena_revenue_branch_sql($branchScope, 's.branch_id', $defaultBranchId);
+if ($isBranchPanel) {
+  session_write_close();
+  $dashboardPanelAuthorized = true;
+  ob_start();
+  try {
+    require __DIR__ . '/dashboard_branch_customer.php';
+    echo ob_get_clean();
+  } catch (Throwable $error) {
+    ob_end_clean();
+    error_log('Adena dashboard panel: ' . $error->getMessage());
+    http_response_code(503);
+  }
+  exit;
+}
+
+$sidebar = (static function (): string {
+  ob_start();
+  require __DIR__ . '/partials_sidebar.php';
+  return ob_get_clean();
+})();
+session_write_close();
+
+$appName = app_config()['app']['name'];
+$storeName = setting('store_name', $appName);
+$storeLogo = setting('store_logo', '');
+$customCss = setting('custom_css', '');
 $chartParams = [
-  'range'=>$range, 'start'=>$rangeStart->format('Y-m-d'), 'end'=>$rangeEnd->modify('-1 day')->format('Y-m-d'),
-  'branch_sql'=>$salesBranchSql, 'clock'=>$clock,
+  'start' => $rangeStart->format('Y-m-d'),
+  'end' => $rangeEnd->modify('-1 day')->format('Y-m-d'),
 ];
-$hourlyPayload = dashboard_hourly_payload($chartParams);
-$weekdayPayload = dashboard_weekday_payload($chartParams);
+$panelParams = ['panel'=>'branch_customer', 'range'=>$range] + $chartParams;
+if ($branchScope['selected'] !== null) $panelParams['branch_id'] = $branchScope['selected'];
 
 $stats = [
   'products' => (int)db()->query("SELECT COUNT(*) c FROM products")->fetch()['c'],
@@ -458,7 +490,7 @@ function format_rupiah($amount)
 </head>
 <body>
   <div class="container">
-    <?php include __DIR__ . '/partials_sidebar.php'; ?>
+    <?=$sidebar?>
     <div class="main">
       <div class="topbar">
         <a class="brand-logo" href="<?php echo e(base_url('admin/dashboard.php')); ?>">
@@ -550,16 +582,8 @@ function format_rupiah($amount)
                 </div>
               </form>
             </div>
-            <p class="chart-period-info"><small>Periode grafik: <span data-hourly-chart-label><?php echo e($hourlyPayload['label']); ?></span> · <span data-hourly-chart-days><?php echo e((string)$hourlyPayload['days']); ?></span> hari</small></p>
+            <p class="chart-period-info"><small>Periode grafik: <span data-hourly-chart-label>Menunggu data</span> · <span data-hourly-chart-days>—</span> hari</small></p>
             <div class="visit-chart hourly-chart" data-hourly-chart>
-              <?php foreach ($hourlyPayload['hourly'] as $row): ?>
-                <?php $height = $hourlyPayload['max_hourly'] > 0 ? (((float)$row['avg'] / (float)$hourlyPayload['max_hourly']) * 54) : 0; ?>
-                <div class="visit-bar">
-                  <div class="visit-bar-value"><?php echo e($row['formatted']); ?></div>
-                  <div class="visit-bar-fill" style="height:<?php echo e(number_format($height, 2, '.', '')); ?>px"></div>
-                  <div class="visit-bar-label"><?php echo e($row['label']); ?></div>
-                </div>
-              <?php endforeach; ?>
             </div>
           </div>
 
@@ -583,22 +607,16 @@ function format_rupiah($amount)
                 </div>
               </form>
             </div>
-            <p class="chart-period-info"><small>Periode grafik: <span data-weekday-chart-label><?php echo e($weekdayPayload['label']); ?></span> · <span data-weekday-chart-days><?php echo e((string)$weekdayPayload['days']); ?></span> hari</small></p>
+            <p class="chart-period-info"><small>Periode grafik: <span data-weekday-chart-label>Menunggu data</span> · <span data-weekday-chart-days>—</span> hari</small></p>
             <div class="visit-chart daily-chart" data-weekday-chart>
-              <?php foreach ($weekdayPayload['weekday'] as $row): ?>
-                <?php $height = $weekdayPayload['max_weekday'] > 0 ? (((float)$row['avg'] / (float)$weekdayPayload['max_weekday']) * 54) : 0; ?>
-                <div class="visit-bar">
-                  <div class="visit-bar-value"><?php echo e($row['formatted']); ?></div>
-                  <div class="visit-bar-fill" style="height:<?php echo e(number_format($height, 2, '.', '')); ?>px"></div>
-                  <div class="visit-bar-label"><?php echo e($row['label']); ?></div>
-                </div>
-              <?php endforeach; ?>
             </div>
           </div>
         </div>
 
-        <?php if (in_array($role, ['owner','admin'], true)): ?>
-          <?php include __DIR__ . '/dashboard_branch_customer.php'; ?>
+        <?php if ($showBranchPanel): ?>
+          <div data-branch-panel="<?=e(base_url('admin/dashboard.php') . '?' . http_build_query($panelParams))?>">
+            <p role="status">Menunggu ringkasan cabang dan pelanggan</p>
+          </div>
         <?php endif; ?>
 
         <?php if ($role === 'owner'): ?>
@@ -959,20 +977,19 @@ function format_rupiah($amount)
       const end = form.querySelector('[data-chart-end]');
       const range = rangeSelect ? rangeSelect.value : 'today';
       if (customWrap) customWrap.hidden = range !== 'custom';
-      chartRequests.get(form)?.abort();
+      const previous = chartRequests.get(form);
       const target = chart === 'weekday' ? document.querySelector('[data-weekday-chart]') : document.querySelector('[data-hourly-chart]');
       const label = document.querySelector(`[data-${chart}-chart-label]`);
       const days = document.querySelector(`[data-${chart}-chart-days]`);
       if (range === 'custom' && (!start?.value || !end?.value)) {
+        previous?.controller.abort();
+        chartRequests.delete(form);
         if (target) target.replaceChildren();
         if (target) target.removeAttribute('aria-busy');
         if (label) label.textContent = 'Isi kedua tanggal';
-        if (days) days.textContent = '0';
+        if (days) days.textContent = '—';
         return;
       }
-
-      const request = new AbortController();
-      chartRequests.set(form, request);
 
       const params = new URLSearchParams({ chart, range });
       const branchId = <?=json_encode($branchScope['selected'])?>;
@@ -982,39 +999,92 @@ function format_rupiah($amount)
         params.set('end', end.value);
       }
 
-      if (target) target.setAttribute('aria-busy', 'true');
+      const key = params.toString();
+      if (previous?.key === key) return;
+      previous?.controller.abort();
+      const controller = new AbortController();
+      const request = { key, controller };
+      chartRequests.set(form, request);
+      target?.replaceChildren();
+      target?.setAttribute('aria-busy', 'true');
+      if (label) label.textContent = 'Memuat grafik…';
+      if (days) days.textContent = '—';
+      const timeout = setTimeout(() => controller.abort(), 12000);
       try {
-        const response = await fetch(`<?php echo e(base_url('admin/dashboard_chart_data.php')); ?>?${params.toString()}`, { headers: { 'Accept': 'application/json' }, signal: request.signal });
+        const response = await fetch(`<?php echo e(base_url('admin/dashboard_chart_data.php')); ?>?${params.toString()}`, {
+          headers: { Accept: 'application/json' },
+          signal: controller.signal,
+          redirect: 'error',
+        });
         if (!response.ok) throw new Error('Gagal mengambil data grafik');
         const data = await response.json();
-        if (chartRequests.get(form) !== request || request.signal.aborted) return;
-        if (chart === 'weekday') {
-          renderVisitChart(target, data.weekday, data.max_weekday, 'avg');
-          if (label) label.textContent = data.label || '';
-          if (days) days.textContent = data.days || '1';
-        } else {
-          renderVisitChart(target, data.hourly, data.max_hourly, 'avg');
-          if (label) label.textContent = data.label || '';
-          if (days) days.textContent = data.days || '1';
-        }
+        if (chartRequests.get(form) !== request) return;
+        if (controller.signal.aborted || !Array.isArray(data?.[chart])) throw new Error('Data grafik tidak valid');
+        renderVisitChart(target, data[chart], data[`max_${chart}`], 'avg');
+        if (label) label.textContent = data.label;
+        if (days) days.textContent = data.days;
       } catch (err) {
-        if (request.signal.aborted || chartRequests.get(form) !== request) return;
+        if (chartRequests.get(form) !== request) return;
         if (target) target.replaceChildren();
         if (label) label.textContent = 'Data grafik tidak tersedia';
-        if (days) days.textContent = '0';
+        if (days) days.textContent = '—';
       } finally {
-        if (chartRequests.get(form) === request && target) target.removeAttribute('aria-busy');
+        clearTimeout(timeout);
+        if (chartRequests.get(form) === request) {
+          chartRequests.delete(form);
+          target?.removeAttribute('aria-busy');
+        }
       }
     }
+
+    function loadWhenVisible(element, load) {
+      if (!('IntersectionObserver' in window)) {
+        load();
+        return;
+      }
+      const observer = new IntersectionObserver(([entry]) => {
+        if (!entry.isIntersecting) return;
+        observer.disconnect();
+        load();
+      }, { rootMargin: '200px' });
+      observer.observe(element);
+    }
+
+    const branchPanel = document.querySelector('[data-branch-panel]');
+    if (branchPanel) loadWhenVisible(branchPanel, async () => {
+      const status = branchPanel.querySelector('[role="status"]');
+      status.textContent = 'Memuat ringkasan cabang dan pelanggan…';
+      branchPanel.setAttribute('aria-busy', 'true');
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 12000);
+      try {
+        const response = await fetch(branchPanel.dataset.branchPanel, {
+          signal: controller.signal,
+          headers: { Accept: 'text/html' },
+          redirect: 'error',
+        });
+        if (!response.ok) throw new Error('Ringkasan tidak tersedia');
+        branchPanel.innerHTML = await response.text();
+      } catch {
+        status.textContent = 'Ringkasan cabang dan pelanggan tidak tersedia';
+      } finally {
+        clearTimeout(timeout);
+        branchPanel.removeAttribute('aria-busy');
+      }
+    });
 
     document.querySelectorAll('[data-chart-filter]').forEach((form) => {
       form.addEventListener('submit', (event) => event.preventDefault());
       const range = form.querySelector('[data-chart-range]');
       const customWrap = form.querySelector('[data-chart-custom-range]');
       if (range && customWrap) customWrap.hidden = range.value !== 'custom';
-      if (range) range.addEventListener('change', () => updateSingleChart(form));
-      form.querySelectorAll('[data-chart-start], [data-chart-end]').forEach((input) => {
-        input.addEventListener('change', () => updateSingleChart(form));
+      let changed = false;
+      form.addEventListener('change', () => {
+        changed = true;
+        updateSingleChart(form);
+      });
+      loadWhenVisible(form, () => {
+        if (!changed) updateSingleChart(form);
       });
     });
   </script>

@@ -14,7 +14,7 @@ if (!current_user_is_owner()) {
   http_response_code(403);
   exit('Halaman pelanggan hanya tersedia untuk owner.');
 }
-ensure_landing_order_tables();
+adena_require_schema(db(), '02b_00_report_schema');
 
 function customer_age(?string $birthDate): ?int {
   if (!$birthDate) return null;

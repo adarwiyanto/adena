@@ -47,6 +47,7 @@ function adena_run_schema_migrations(PDO $pdo): void {
             '02a_03_pos_sync',
             '02a_04_api_support',
             '02a_05_api_tokens',
+            '02b_00_report_schema',
         ];
         $applied = $pdo->query('SELECT version FROM schema_migrations')->fetchAll(PDO::FETCH_COLUMN);
         $record = $pdo->prepare('INSERT INTO schema_migrations (version) VALUES (?)');

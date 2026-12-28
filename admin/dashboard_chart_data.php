@@ -17,6 +17,7 @@ header('Cache-Control: no-store');
 
 try {
   $scope = adena_revenue_report_scope($user, $_GET['branch_id'] ?? null);
+  session_write_close();
   $params = array_intersect_key($_GET, array_flip(['chart', 'range', 'start', 'end']));
   $params['branch_sql'] = adena_revenue_branch_sql($scope, 'branch_id', max(1, (int)setting('active_branch_id', '1')));
   echo json_encode(dashboard_chart_payload($params), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);

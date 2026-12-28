@@ -3,7 +3,8 @@ require_once __DIR__ . '/../../core/api_pairing.php';
 require_once __DIR__ . '/../../core/store_kpi_finance.php';
 require_once __DIR__ . '/../../core/revenue_periods.php';
 require_once __DIR__ . '/../../core/single_branch.php';
-$connection = pairing_auth('readonly');
+header('Cache-Control: no-store');
+$connection = pairing_auth('readonly', true);
 
 function adena_bo_sales_columns(): array {
   static $columns = null;
@@ -134,6 +135,9 @@ foreach (['today','yesterday','two_days_ago','current_month','previous_month','c
   ];
 }
 $todaySales = $periods['today'];
+if (($_GET['view'] ?? null) === 'revenue') {
+  pairing_ok(['data'=>['revenue_periods'=>$periods]]);
+}
 $monthSales = adena_bo_sales_summary($requestedMonth, $branchId);
 // Finance and operational metadata retain their existing store-wide scope.
 $financeSales = $branchId === null ? $monthSales : adena_bo_sales_summary($requestedMonth, null);

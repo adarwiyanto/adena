@@ -10,13 +10,7 @@ require_admin();
 ensure_rbac_schema();
 $me = require_menu_access('customers', 'view');
 
-function ensure_customer_recap_sales_columns(): void {
-  try { db()->exec("ALTER TABLE sales ADD COLUMN customer_name VARCHAR(150) NULL"); } catch (Throwable $e) {}
-  try { db()->exec("ALTER TABLE sales ADD COLUMN customer_phone VARCHAR(50) NULL"); } catch (Throwable $e) {}
-  try { db()->exec("ALTER TABLE sales ADD KEY idx_sales_customer_name (customer_name)"); } catch (Throwable $e) {}
-  try { db()->exec("ALTER TABLE sales ADD KEY idx_sales_customer_phone (customer_phone)"); } catch (Throwable $e) {}
-}
-ensure_customer_recap_sales_columns();
+adena_require_schema(db(), '02a_03_pos_sync');
 
 $q = trim((string)($_GET['q'] ?? ''));
 $sort = (string)($_GET['sort'] ?? 'name');

@@ -1,7 +1,11 @@
 <?php
+if (empty($dashboardPanelAuthorized)) {
+  http_response_code(404);
+  exit;
+}
 require_once __DIR__ . '/../core/inventory.php';
 ensure_inventory_module_schema();
-ensure_landing_order_tables();
+adena_require_schema(db(), '02b_00_report_schema');
 
 $dashboardBranchRows = [];
 $dashboardTopProductsByBranch = [];
@@ -99,7 +103,9 @@ try {
     $bid = (int)$row['branch_id'];
     if (!isset($dashboardPeakDayByBranch[$bid]) || (int)$row['c'] > (int)$dashboardPeakDayByBranch[$bid]['c']) $dashboardPeakDayByBranch[$bid] = $row;
   }
-} catch (Throwable $e) {}
+} catch (Throwable $e) {
+  throw new RuntimeException('Hari teramai tidak tersedia.', 0, $e);
+}
 
 $stmt = db()->prepare(" 
   SELECT COALESCE(branch_id, ?) AS branch_id, HOUR(sold_at) h, COUNT(DISTINCT COALESCE(NULLIF(transaction_code,''), CONCAT('LEGACY-', id))) c
@@ -113,11 +119,12 @@ try {
     $bid = (int)$row['branch_id'];
     if (!isset($dashboardPeakHourByBranch[$bid]) || (int)$row['c'] > (int)$dashboardPeakHourByBranch[$bid]['c']) $dashboardPeakHourByBranch[$bid] = $row;
   }
-} catch (Throwable $e) {}
+} catch (Throwable $e) {
+  throw new RuntimeException('Jam teramai tidak tersedia.', 0, $e);
+}
 
 $last30StartStr = (new DateTimeImmutable('today'))->modify('-30 days')->format('Y-m-d 00:00:00');
-foreach ($branchBaseRows as $b) {
-  $bid = (int)$b['id'];
+foreach (array_keys($dashboardBranchRows) as $bid) {
   $stmt = db()->prepare(" 
     SELECT p.name, ledger.stock_qty, recent.last_sold
     FROM (
@@ -173,7 +180,9 @@ try {
     if (!empty($c['last_order'])) { try { if ((new DateTimeImmutable($c['last_order'])) >= (new DateTimeImmutable('today'))->modify('-30 days')) $dashCustomerStats['active']++; } catch (Throwable $e) {} }
   }
   arsort($dashDomicileGroups);
-} catch (Throwable $e) {}
+} catch (Throwable $e) {
+  throw new RuntimeException('Ringkasan pelanggan tidak tersedia.', 0, $e);
+}
 $genderMapDash = ['male'=>'Laki-laki','female'=>'Perempuan','other'=>'Lainnya'];
 ?>
 <div class="card" style="margin-top:16px">

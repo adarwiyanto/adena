@@ -18,27 +18,27 @@ function customer_find_by_username(string $username): ?array {
   return $customer ?: null;
 }
 
-function username_exists_anywhere(string $username, ?string $ignoreType = null, ?int $ignoreId = null): bool {
+function username_exists_anywhere(string $username, ?string $ignoreType = null, ?int $ignoreId = null, ?PDO $pdo = null): bool {
   $username = normalize_username($username);
   if ($username === '') return false;
 
   if ($ignoreType !== 'user') {
-    $stmt = db()->prepare("SELECT id FROM users WHERE username = ? LIMIT 1");
+    $stmt = ($pdo ?? db())->prepare("SELECT id FROM users WHERE username = ? LIMIT 1");
     $stmt->execute([$username]);
     $row = $stmt->fetch();
     if ($row) return true;
   } else {
-    $stmt = db()->prepare("SELECT id FROM users WHERE username = ? AND id <> ? LIMIT 1");
+    $stmt = ($pdo ?? db())->prepare("SELECT id FROM users WHERE username = ? AND id <> ? LIMIT 1");
     $stmt->execute([$username, (int)$ignoreId]);
     if ($stmt->fetch()) return true;
   }
 
   if ($ignoreType !== 'customer') {
-    $stmt = db()->prepare("SELECT id FROM customers WHERE username = ? LIMIT 1");
+    $stmt = ($pdo ?? db())->prepare("SELECT id FROM customers WHERE username = ? LIMIT 1");
     $stmt->execute([$username]);
     if ($stmt->fetch()) return true;
   } else {
-    $stmt = db()->prepare("SELECT id FROM customers WHERE username = ? AND id <> ? LIMIT 1");
+    $stmt = ($pdo ?? db())->prepare("SELECT id FROM customers WHERE username = ? AND id <> ? LIMIT 1");
     $stmt->execute([$username, (int)$ignoreId]);
     if ($stmt->fetch()) return true;
   }
@@ -72,18 +72,18 @@ function customer_slug_username_seed(string $value): string {
   return $value !== '' ? $value : 'customer';
 }
 
-function customer_build_unique_username(string $seed, int $ignoreCustomerId = 0): string {
+function customer_build_unique_username(string $seed, int $ignoreCustomerId = 0, ?PDO $pdo = null): string {
   $seed = customer_slug_username_seed($seed);
   $candidate = $seed;
   $suffix = 1;
-  while (username_exists_anywhere($candidate, 'customer', $ignoreCustomerId > 0 ? $ignoreCustomerId : null)) {
+  while (username_exists_anywhere($candidate, 'customer', $ignoreCustomerId > 0 ? $ignoreCustomerId : null, $pdo)) {
     $candidate = $seed . $suffix;
     $suffix++;
   }
   return $candidate;
 }
 
-function customer_generate_username_from_row(array $customer): string {
+function customer_generate_username_from_row(array $customer, ?PDO $pdo = null): string {
   $email = trim((string)($customer['email'] ?? ''));
   if ($email !== '' && strpos($email, '@') !== false) {
     $localPart = explode('@', $email, 2)[0];
@@ -93,18 +93,18 @@ function customer_generate_username_from_row(array $customer): string {
     }
   }
   $nameSeed = customer_slug_username_seed((string)($customer['name'] ?? 'customer'));
-  return customer_build_unique_username($nameSeed, (int)($customer['id'] ?? 0));
+  return customer_build_unique_username($nameSeed, (int)($customer['id'] ?? 0), $pdo);
 }
 
-function customer_backfill_usernames(): int {
-  $stmt = db()->query("SELECT id, name, email FROM customers WHERE username IS NULL OR TRIM(username) = '' ORDER BY id ASC");
+function customer_backfill_usernames(?PDO $pdo = null): int {
+  $stmt = ($pdo ?? db())->query("SELECT id, name, email FROM customers WHERE username IS NULL OR TRIM(username) = '' ORDER BY id ASC");
   $rows = $stmt->fetchAll();
   if (!$rows) return 0;
 
   $updated = 0;
-  $update = db()->prepare("UPDATE customers SET username = ? WHERE id = ?");
+  $update = ($pdo ?? db())->prepare("UPDATE customers SET username = ? WHERE id = ?");
   foreach ($rows as $row) {
-    $username = customer_generate_username_from_row($row);
+    $username = customer_generate_username_from_row($row, $pdo);
     $update->execute([$username, (int)$row['id']]);
     $updated++;
   }

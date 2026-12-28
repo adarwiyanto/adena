@@ -68,13 +68,19 @@ function pairing_scope_allows(string $have,string $need): bool {
   if($have==='web_readonly' && in_array($need,['products.read','categories.read','images.read','web_readonly'],true)) return true;
   return false;
 }
-function pairing_auth(string $need=''): array {
+function pairing_auth(string $need='', bool $coalesceDashboardUse=false): array {
   ensure_api_pairing_schema(); $token=pairing_bearer_token(); if($token==='' || strlen($token)<20) pairing_err('Token pairing kosong/tidak valid.',401);
   $hash=hash('sha256',$token);
-  $st=db()->prepare("SELECT * FROM api_connections WHERE status='active' AND token_hash=? ORDER BY id DESC LIMIT 1"); $st->execute([$hash]); $row=$st->fetch(PDO::FETCH_ASSOC);
+  $recent = 'last_used_at >= NOW() - INTERVAL 30 SECOND';
+  $columns = $coalesceDashboardUse ? "*, ($recent) AS dashboard_use_recent" : '*';
+  $st=db()->prepare("SELECT $columns FROM api_connections WHERE status='active' AND token_hash=? ORDER BY id DESC LIMIT 1"); $st->execute([$hash]); $row=$st->fetch(PDO::FETCH_ASSOC);
   if(!$row) pairing_err('Token pairing tidak dikenal.',401);
   if(!pairing_scope_allows((string)$row['access_scope'],$need)) pairing_err('Scope koneksi tidak mencukupi: '.$need,403);
-  db()->prepare('UPDATE api_connections SET last_used_at=NOW() WHERE id=?')->execute([(int)$row['id']]);
+  if (!$coalesceDashboardUse || empty($row['dashboard_use_recent'])) {
+    $guard = $coalesceDashboardUse ? " AND (last_used_at IS NULL OR NOT ($recent))" : '';
+    db()->prepare('UPDATE api_connections SET last_used_at=NOW() WHERE id=?' . $guard)->execute([(int)$row['id']]);
+  }
+  unset($row['dashboard_use_recent']);
   return $row;
 }
 function pairing_remote_json(string $baseUrl,string $path,array $payload=[],string $method='POST',string $token='',int $timeout=18): array {
