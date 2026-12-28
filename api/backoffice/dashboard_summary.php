@@ -2,27 +2,9 @@
 require_once __DIR__ . '/../../core/api_pairing.php';
 require_once __DIR__ . '/../../core/store_kpi_finance.php';
 require_once __DIR__ . '/../../core/revenue_periods.php';
-require_once __DIR__ . '/../../core/single_branch.php';
+require_once __DIR__ . '/../../core/backoffice_sales.php';
 header('Cache-Control: no-store');
 $connection = pairing_auth('readonly', true);
-
-function adena_bo_sales_columns(): array {
-  static $columns = null;
-  if ($columns === null) {
-    $columns = db()->query("SELECT COLUMN_NAME FROM information_schema.COLUMNS
-      WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='sales'")->fetchAll(PDO::FETCH_COLUMN);
-  }
-  return $columns;
-}
-
-function adena_bo_sales_filter_sql(): string {
-  $columns = adena_bo_sales_columns();
-  $where = [];
-  if (in_array('return_reason', $columns, true)) $where[] = "(return_reason IS NULL OR return_reason='')";
-  if (in_array('is_active_revision', $columns, true)) $where[] = 'COALESCE(is_active_revision,1)=1';
-  if (in_array('include_in_sales_report', $columns, true)) $where[] = 'COALESCE(include_in_sales_report,1)=1';
-  return $where ? ' AND '.implode(' AND ', $where) : '';
-}
 
 function adena_bo_sales_summary(array $period, ?int $branchId): array {
   $out = ['transactions'=>0, 'revenue'=>0.0, 'status'=>'missing'];
@@ -108,19 +90,10 @@ if (array_key_exists('start_date', $_GET) || array_key_exists('end_date', $_GET)
   }
 }
 
-$branchId = null;
-if (array_key_exists('branch_id', $_GET)) {
-  $branchId = filter_var($_GET['branch_id'], FILTER_VALIDATE_INT, ['options'=>['min_range'=>1]]);
-  if (!$branchId || !pairing_scope_allows((string)$connection['access_scope'], 'sales.view')
-      || $branchId !== adena_single_branch_id()) {
-    pairing_err('Cabang di luar cakupan koneksi.', 403);
-  }
-  $branch = db()->prepare('SELECT id FROM branches WHERE id=? AND is_active=1');
-  $branch->execute([$branchId]);
-  if (!$branch->fetchColumn()) pairing_err('Cabang di luar cakupan koneksi.', 403);
-}
-
-$scope = ['type'=>$branchId === null ? 'store' : 'branch', 'branch_id'=>$branchId];
+$branchId = adena_bo_sales_branch($connection);
+$scope = adena_bo_sales_scope($branchId);
+adena_bo_report_snapshot(db());
+$version = adena_bo_report_version(db(), 'sales');
 $periods = [];
 foreach (['today','yesterday','two_days_ago','current_month','previous_month','custom'] as $key) {
   $period = $key === 'custom' ? $custom : adena_revenue_period($key, null, null, $clock);
@@ -132,15 +105,17 @@ foreach (['today','yesterday','two_days_ago','current_month','previous_month','c
     'currency'=>'IDR',
     'as_of'=>$clock->format(DATE_ATOM),
     'formula_version'=>'main_total_v1',
-  ];
+  ] + $version;
 }
 $todaySales = $periods['today'];
 if (($_GET['view'] ?? null) === 'revenue') {
-  pairing_ok(['data'=>['revenue_periods'=>$periods]]);
+  db()->commit();
+  pairing_ok(['data'=>['revenue_periods'=>$periods] + $version]);
 }
 $monthSales = adena_bo_sales_summary($requestedMonth, $branchId);
 // Finance and operational metadata retain their existing store-wide scope.
 $financeSales = $branchId === null ? $monthSales : adena_bo_sales_summary($requestedMonth, null);
+db()->commit();
 $employees=count(adena_store_employee_rows(true));$store=adena_store_identity();$distribution=adena_bo_distribution_summary();$production=adena_bo_production_summary($today,$monthStart,$monthEnd);$kpi=adena_bo_kpi_summary($monthStart);$finance=adena_bo_finance_summary($monthStart,$monthEnd,(float)$financeSales['revenue']);$products=0;try{$products=(int)db()->query('SELECT COUNT(*) FROM products')->fetchColumn();}catch(Throwable $e){}
 $data=[
  'system'=>['type'=>'adena','name'=>$store['name']], 'store_name'=>$store['name'],'connection_label'=>$store['name'],
@@ -170,4 +145,4 @@ $errors = [];
 if ($todaySales['status'] !== 'ok') $errors['today_sales'] = $todaySales['status'];
 if ($monthSales['status'] !== 'ok') $errors['month_sales'] = $monthSales['status'];
 if ($errors) $data['errors'] = $errors;
-pairing_ok(['data'=>$data]);
+pairing_ok(['data'=>$data + $version + ['scope'=>$scope,'formula_version'=>'main_total_v1']]);
