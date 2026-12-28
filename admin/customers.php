@@ -86,7 +86,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
   redirect(base_url('admin/customers.php'));
 }
 
-$customers = db()->query(" 
+$customers = db()->query("
   SELECT c.id, c.name, c.username, c.email, c.phone, c.gender, c.birth_date, c.domicile, c.instagram, c.loyalty_points, c.created_at,
          NULLIF(GREATEST(
            COALESCE(os.last_order_at, '1000-01-01 00:00:00'),
@@ -108,13 +108,20 @@ $customers = db()->query("
            ),
            (
              SELECT p3.name
-             FROM sales s3
+             FROM (
+               SELECT customer_id,
+                      CASE WHEN customer_id IS NULL THEN TRIM(customer_phone) END AS customer_phone,
+                      product_id, SUM(qty) AS qty, SUM(total) AS total
+               FROM sales
+               WHERE (customer_id IS NOT NULL OR customer_phone IS NOT NULL)
+                 AND COALESCE(return_status,'none') <> 'returned'
+                 AND COALESCE(is_active_revision,1) = 1
+               GROUP BY customer_id, CASE WHEN customer_id IS NULL THEN TRIM(customer_phone) END, product_id
+             ) s3
              JOIN products p3 ON p3.id=s3.product_id
-             WHERE (s3.customer_id=c.id OR (s3.customer_id IS NULL AND COALESCE(c.phone,'') <> '' AND TRIM(s3.customer_phone)=TRIM(c.phone)))
-               AND COALESCE(s3.return_status,'none') <> 'returned'
-               AND COALESCE(s3.is_active_revision,1) = 1
+             WHERE s3.customer_id=c.id OR (s3.customer_id IS NULL AND COALESCE(c.phone,'') <> '' AND s3.customer_phone=TRIM(c.phone))
              GROUP BY p3.id, p3.name
-             ORDER BY SUM(s3.qty) DESC, SUM(s3.total) DESC
+             ORDER BY SUM(s3.qty) DESC, SUM(s3.total) DESC, p3.id
              LIMIT 1
            )
          ) AS top_product
