@@ -1,0 +1,17 @@
+Options -Indexes -ExecCGI -MultiViews
+<FilesMatch ".*">
+  Require all denied
+</FilesMatch>
+<FilesMatch "^[a-f0-9]{64}-(64|128|320|640)\.(jpg|png|webp)$">
+  Require all granted
+  SetHandler none
+  <IfModule mod_headers.c>
+    Header set Cache-Control "public, max-age=31536000, immutable"
+    Header set X-Content-Type-Options "nosniff"
+  </IfModule>
+</FilesMatch>
+<IfModule mod_mime.c>
+  AddType image/webp .webp
+  AddType image/jpeg .jpg
+  AddType image/png .png
+</IfModule>

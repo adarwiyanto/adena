@@ -422,12 +422,12 @@ ipcMain.handle('auth:logoutWithPrompt', async () => {
 });
 ipcMain.handle('sync:master', async (_, options) => syncMaster(options || {}));
 ipcMain.handle('sync:pending', async () => syncPendingTransactions());
-ipcMain.handle('image:cacheProduct', async (_, payload) => cacheProductImage(payload?.productId, payload?.imagePath));
+ipcMain.handle('image:cacheProduct', async (_, payload) => cacheProductImage(payload?.productId));
 ipcMain.handle('sale:saveLocal', async (_, payload) => saveSaleLocally(payload));
 
 ipcMain.handle('pos:state', () => {
   const db = initDb();
-  const products = db.prepare('SELECT id, name, price, category, category_id, category_name, image_path, local_image_path FROM products ORDER BY name').all();
+  const products = db.prepare('SELECT id, name, price, category, category_id, category_name, image_path, image_version, local_image_path, image_downloaded_at FROM products ORDER BY name').all();
   const categories = db.prepare('SELECT id, name FROM product_categories ORDER BY name').all();
   const guides = db.prepare('SELECT id, name FROM guides WHERE is_active = 1 ORDER BY name').all();
   const paymentMethods = db.prepare('SELECT code, name FROM payment_methods WHERE is_active = 1 ORDER BY sort_order, id').all();

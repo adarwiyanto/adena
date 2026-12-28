@@ -4,6 +4,7 @@
  * Download data master untuk POS Desktop.
  */
 require_once __DIR__ . '/../helpers.php';
+require_once __DIR__ . '/../../lib/product_images.php';
 
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'GET') {
     api_err('Method tidak diizinkan.', 405);
@@ -100,6 +101,12 @@ try {
                    ($hasFilter ? " AND updated_at >= ?" : "") .
                    " ORDER BY is_favorite DESC, name ASC";
     $products = safe_rows($pdo, 'products', $productSql, $hasFilter ? [$sinceParam] : [], $debugNotes);
+
+    foreach ($products as &$product) {
+        $variant = product_image_pos_variant((string)($product['image_path'] ?? ''));
+        if ($variant) $product['image_version'] = substr($variant, 0, 64);
+    }
+    unset($product);
 
     $categories = safe_rows(
         $pdo,

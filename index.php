@@ -6,13 +6,15 @@ require_once __DIR__ . '/core/auth.php';
 require_once __DIR__ . '/core/csrf.php';
 require_once __DIR__ . '/core/customer_auth.php';
 require_once __DIR__ . '/core/inventory.php';
+require_once __DIR__ . '/lib/product_images.php';
+require_once __DIR__ . '/lib/catalog_pagination.php';
 
 try {
   ensure_products_category_column();
   ensure_products_best_seller_column();
   ensure_landing_order_tables();
   ensure_inventory_module_schema();
-  $products = db()->query("SELECT * FROM products WHERE show_on_landing = 1 ORDER BY is_best_seller DESC, id DESC")->fetchAll();
+  [$products, $page, $hasNext] = catalog_page('WHERE show_on_landing = 1', 'is_best_seller DESC, id DESC');
 } catch (Throwable $e) {
   header('Location: install/index.php');
   exit;
@@ -41,8 +43,16 @@ $err = $_SESSION['landing_err'] ?? '';
 unset($_SESSION['landing_notice'], $_SESSION['landing_err']);
 
 $productsById = [];
-foreach ($products as $p) {
-  $productsById[(int)$p['id']] = $p;
+$cartProductIds = array_keys($cart);
+if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+  $cartProductIds[] = (int)($_POST['product_id'] ?? 0);
+}
+$cartProductIds = array_values(array_unique(array_filter(array_map('intval', $cartProductIds))));
+if ($cartProductIds) {
+  $placeholders = implode(',', array_fill(0, count($cartProductIds), '?'));
+  $lookup = db()->prepare("SELECT id, name, price FROM products WHERE show_on_landing=1 AND id IN ($placeholders)");
+  $lookup->execute($cartProductIds);
+  foreach ($lookup as $p) $productsById[(int)$p['id']] = $p;
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -146,7 +156,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
   $_SESSION['landing_cart'] = $cart;
   $_SESSION['landing_notice'] = $notice;
   $_SESSION['landing_err'] = $err;
-  redirect(base_url('index.php'));
+  redirect(base_url('index.php' . ($page > 1 ? '?page=' . $page : '')));
 }
 
 $cartItems = [];
@@ -211,7 +221,7 @@ $loginButton = '<div style="display:flex;gap:8px;flex-wrap:wrap">' . implode('',
             <button class="card landing-product-card" type="submit">
               <span class="landing-product-body">
                 <?php if (!empty($p['image_path'])): ?>
-                  <img class="thumb" src="<?php echo e(upload_url($p['image_path'], 'image')); ?>" alt="">
+                  <?php echo product_image_markup($p, 'public'); ?>
                 <?php else: ?>
                   <span class="thumb landing-product-thumb-fallback">No Img</span>
                 <?php endif; ?>
@@ -233,7 +243,7 @@ $loginButton = '<div style="display:flex;gap:8px;flex-wrap:wrap">' . implode('',
             <div class="card landing-product-card landing-product-card-disabled">
               <span class="landing-product-body">
                 <?php if (!empty($p['image_path'])): ?>
-                  <img class="thumb" src="<?php echo e(upload_url($p['image_path'], 'image')); ?>" alt="">
+                  <?php echo product_image_markup($p, 'public'); ?>
                 <?php else: ?>
                   <span class="thumb landing-product-thumb-fallback">No Img</span>
                 <?php endif; ?>
@@ -254,6 +264,7 @@ $loginButton = '<div style="display:flex;gap:8px;flex-wrap:wrap">' . implode('',
       <?php endforeach; ?>
     </div>
   <?php
+    catalog_page_links('index.php', $page, $hasNext);
     $productCards = ob_get_clean();
     $noticeBlock = '';
     if ($notice) {

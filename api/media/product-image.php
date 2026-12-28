@@ -12,6 +12,7 @@ require_once __DIR__ . '/../helpers.php';
 require_once __DIR__ . '/../../config/upload.php';
 
 $token = require_api_token();
+require_once __DIR__ . '/../../lib/product_images.php';
 
 function media_fail_image(string $message, int $status = 404): void {
     http_response_code($status);
@@ -89,11 +90,19 @@ if ($id <= 0) {
     media_fail_image('ID produk tidak valid', 422);
 }
 
-$stmt = db()->prepare('SELECT id, image_path, updated_at FROM products WHERE id = ? LIMIT 1');
+$stmt = db()->prepare('SELECT id, image_path, updated_at, show_on_pos FROM products WHERE id = ? LIMIT 1');
 $stmt->execute([$id]);
 $product = $stmt->fetch(PDO::FETCH_ASSOC);
 if (!$product) {
     media_fail_image('Produk tidak ditemukan', 404);
+}
+
+if (($_GET['thumbnail'] ?? '') === '1' && (int)$product['show_on_pos'] === 1) {
+    $name = product_image_pos_variant((string)$product['image_path']);
+    if ($name && is_file(product_image_directory() . $name)) {
+        $mime = ['jpg' => 'image/jpeg', 'png' => 'image/png', 'webp' => 'image/webp'][pathinfo($name, PATHINFO_EXTENSION)];
+        product_image_send(product_image_directory() . $name, $mime, substr($name, 0, 64));
+    }
 }
 
 $filename = media_safe_filename($product['image_path'] ?? '');
@@ -101,7 +110,7 @@ if ($filename === '') {
     media_fail_image('Produk belum memiliki gambar valid', 404);
 }
 
-$file = media_find_file($filename);
+$file = media_find_file($filename) ?? product_image_original((string)$product['image_path']);
 if (!$file) {
     media_fail_image('File gambar produk tidak ditemukan', 404);
 }
@@ -128,18 +137,5 @@ if (!isset($allowed[$mime])) {
     media_fail_image('Tipe file gambar tidak didukung', 415);
 }
 
-$etag = '"product-' . $id . '-' . md5($filename . '|' . filesize($file) . '|' . filemtime($file)) . '"';
-header('Content-Type: ' . $mime);
-header('Content-Length: ' . filesize($file));
-header('Cache-Control: private, max-age=86400');
-header('ETag: ' . $etag);
-header('X-Content-Type-Options: nosniff');
 header('Content-Disposition: inline; filename="' . rawurlencode($filename) . '"');
-
-if (trim((string)($_SERVER['HTTP_IF_NONE_MATCH'] ?? '')) === $etag) {
-    http_response_code(304);
-    exit;
-}
-
-readfile($file);
-exit;
+product_image_send($file, $mime);

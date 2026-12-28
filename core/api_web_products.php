@@ -211,7 +211,7 @@ function web_product_download_image(string $imageUrl, string $token): ?string {
              "Accept: image/jpeg,image/png,*/*\r\n" .
              "User-Agent: Adena-Web-Product-Importer/1.0\r\n";
   $ctx = stream_context_create(['http' => ['method' => 'GET', 'header' => $headers, 'timeout' => 20, 'ignore_errors' => true]]);
-  $raw = @file_get_contents($imageUrl, false, $ctx);
+  $raw = @file_get_contents($imageUrl, false, $ctx, 0, 2 * 1024 * 1024 + 1);
   if ($raw === false || strlen($raw) < 16 || strlen($raw) > 2 * 1024 * 1024) return null;
   $finfo = new finfo(FILEINFO_MIME_TYPE);
   $mime = $finfo->buffer($raw);
@@ -221,8 +221,19 @@ function web_product_download_image(string $imageUrl, string $token): ?string {
   if (!$ext) return null;
   $name = bin2hex(random_bytes(16)) . '.' . $ext;
   $dest = UPLOAD_IMG . $name;
-  if (@file_put_contents($dest, $raw) === false) return null;
-  return $name;
+  $staging = UPLOAD_IMG . '.import-' . bin2hex(random_bytes(16));
+  require_once __DIR__ . '/../lib/product_images.php';
+  try {
+    product_image_atomic($staging, $raw);
+    product_image_generate($name, $staging);
+    if (!@rename($staging, $dest)) throw new RuntimeException('Original impor gagal disimpan.');
+    return $name;
+  } catch (Throwable $e) {
+    error_log('Pemrosesan foto impor: ' . $e->getMessage());
+    return null;
+  } finally {
+    if (is_file($staging)) @unlink($staging);
+  }
 }
 
 function web_product_options_from_remote(array $r, array $options): array {

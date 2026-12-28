@@ -3,7 +3,7 @@ const bankRequiredCodes = new Set(['qris', 'transfer', 'edc', 'credit_card']);
 const SYNC_MODULES = ['Koneksi API', 'Produk', 'Kategori', 'Guide', 'Bank/payment', 'Setting/theme/logo', 'Thumbnail produk', 'Shift', 'Riwayat transaksi', 'Order landing page', 'Pending transaksi lokal', 'Pending shift lokal'];
 const $ = (s) => document.querySelector(s);
 let toastTimer;
-const imageCacheQueue = new Set();
+const imageCacheQueue = new Map();
 
 function showView(id) { ['login-view', 'sync-view', 'pos-view'].forEach((v) => document.getElementById(v).classList.toggle('active', v === id)); }
 function rupiah(v) { return `Rp ${Number(v || 0).toLocaleString('id-ID')}`; }
@@ -18,39 +18,22 @@ function toAbsoluteImageUrl(path) {
   return baseUrl ? `${baseUrl}/${p.replace(/^\//, '')}` : p;
 }
 
-function productImageOnlineUrl(product) {
-  if (!product?.image_path) return '';
-  const raw = String(product.image_path || '').trim();
-  if (!raw) return '';
-  if (/^https?:\/\//i.test(raw) || raw.startsWith('data:')) return raw;
-  const baseUrl = String($('#api-base-url').value || '').trim().replace(/\/$/, '');
-  if (!baseUrl) return raw;
-
-  // Prefer the token-protected media endpoint for private_uploads images.
-  const qs = new URLSearchParams({ id: String(product.id) });
-  qs.set('v', raw);
-  return `${baseUrl}/api/media/product-image.php?${qs.toString()}`;
-}
-
-async function cacheProductImageInBackground(product, imgEl) {
-  if (!product?.id || !product?.image_path || product.local_image_path) return;
-  const key = `${product.id}:${product.image_path}`;
-  if (imageCacheQueue.has(key)) return;
-  imageCacheQueue.add(key);
-  try {
-    const res = await window.desktopAPI.cacheProductImage({ productId: product.id, imagePath: product.image_path });
+function cacheProductImageInBackground(product, imgEl) {
+  if (!product?.id || !product.image_path) return;
+  const key = JSON.stringify([product.id, product.image_path, product.image_version]);
+  let pending = imageCacheQueue.get(key);
+  if (!pending) {
+    pending = window.desktopAPI.cacheProductImage({ productId: product.id })
+      .finally(() => imageCacheQueue.delete(key));
+    imageCacheQueue.set(key, pending);
+  }
+  pending.then((res) => {
     if (res?.ok && res.local_image_path) {
       product.local_image_path = res.local_image_path;
-      if (imgEl && document.body.contains(imgEl)) {
-        imgEl.src = res.local_image_path;
-        imgEl.classList.remove('is-placeholder');
-      }
+      product.image_downloaded_at = true;
+      if (imgEl.isConnected) imgEl.src = res.local_image_path;
     }
-  } catch (error) {
-    console.warn('[image:cache] renderer failed', error);
-  } finally {
-    imageCacheQueue.delete(key);
-  }
+  }).catch((error) => console.warn('[image:cache] renderer failed', error));
 }
 
 function applyTheme(settings = {}) {
@@ -422,20 +405,36 @@ function renderProducts(filter = '') {
   wrap.innerHTML = '';
   filtered.forEach((p) => {
     const div = document.createElement('div');
-    const image = p.local_image_path || productImageOnlineUrl(p) || toAbsoluteImageUrl(p.image_path || '');
     div.className = 'product-card';
-    div.innerHTML = `${image ? `<img src="${image}" alt="${p.name}"/>` : noPhotoHtml()}<strong>${p.name}</strong><div>${rupiah(p.price)}</div>`;
-    const img = div.querySelector('img');
-    if (img) {
-      img.onerror = () => {
-        const placeholder = document.createElement('div');
-        placeholder.className = 'no-photo';
-        placeholder.textContent = 'NO PHOTO';
-        img.replaceWith(placeholder);
+    div.innerHTML = noPhotoHtml();
+    const placeholder = div.firstElementChild;
+    if (p.local_image_path || p.image_path) {
+      const img = document.createElement('img');
+      img.alt = p.name;
+      img.loading = 'lazy';
+      img.decoding = 'async';
+      img.hidden = !p.local_image_path;
+      img.onload = () => {
+        img.hidden = false;
+        placeholder.hidden = true;
       };
-      img.onload = () => cacheProductImageInBackground(p, img);
-      cacheProductImageInBackground(p, img);
+      img.onerror = () => {
+        img.hidden = true;
+        placeholder.hidden = false;
+        if (!img.dataset.retried) {
+          img.dataset.retried = '1';
+          cacheProductImageInBackground(p, img);
+        }
+      };
+      div.prepend(img);
+      if (p.local_image_path) img.src = p.local_image_path;
+      if (!p.image_downloaded_at) cacheProductImageInBackground(p, img);
     }
+    const name = document.createElement('strong');
+    name.textContent = p.name;
+    const price = document.createElement('div');
+    price.textContent = rupiah(p.price);
+    div.append(name, price);
     div.onclick = () => addToCart(p);
     wrap.appendChild(div);
   });

@@ -390,6 +390,7 @@
   justify-content:center;
 }
 
+.pos-product-thumb picture,
 .pos-product-thumb img{
   width:100%;
   height:100%;

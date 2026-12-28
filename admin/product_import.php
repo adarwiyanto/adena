@@ -93,6 +93,7 @@ function ensure_category_name(string $name): void {
 function import_remote_products(array $conn, array $options): array {
   $remoteProducts = fetch_remote_products_for_connection($conn);
   $rows = make_preview_rows((int)$conn['id'], $remoteProducts);
+  $publishIds = [];
   $new = 0; $updated = 0; $skipped = 0; $conflict = 0; $images = 0; $imageFail = 0;
   $pdo = db();
   $pdo->beginTransaction();
@@ -112,7 +113,14 @@ function import_remote_products(array $conn, array $options): array {
       $imagePath = null;
       if (!empty($options['import_images']) && !empty($r['image_url'])) {
         $downloaded = web_product_download_image((string)$r['image_url'], (string)$conn['token']);
-        if ($downloaded) { $imagePath = $downloaded; $images++; } else { $imageFail++; }
+        if ($downloaded) {
+          $imagePath = $downloaded;
+          $images++;
+        } else {
+          $imageFail++;
+          // An incomplete image import must be eligible for the next retry.
+          $hash = '';
+        }
       }
 
       if ($localId > 0) {
@@ -134,6 +142,7 @@ function import_remote_products(array $conn, array $options): array {
         $localId = (int)$pdo->lastInsertId();
         $new++;
       }
+      if ($imagePath !== null || $vals['show_on_landing'] === 1) $publishIds[] = $localId;
       $pdo->prepare('INSERT INTO product_import_mappings (connection_id, remote_base_url, remote_product_id, remote_hash, local_product_id, last_imported_at) VALUES (?,?,?,?,?,NOW()) ON DUPLICATE KEY UPDATE remote_hash=VALUES(remote_hash), local_product_id=VALUES(local_product_id), last_imported_at=NOW()')
         ->execute([(int)$conn['id'], normalize_remote_base_url((string)$conn['base_url']), $remoteId, $hash, $localId]);
     }
@@ -142,6 +151,10 @@ function import_remote_products(array $conn, array $options): array {
   } catch (Throwable $e) {
     $pdo->rollBack();
     throw $e;
+  }
+  if ($publishIds) {
+    require_once __DIR__ . '/../lib/product_images.php';
+    foreach ($publishIds as $id) product_image_publish_for_product($id);
   }
   web_product_log_import((int)$conn['id'], 'success', $new, $updated, $skipped, $conflict, 'Gambar berhasil: ' . $images . ', gagal: ' . $imageFail);
   return compact('new','updated','skipped','conflict','images','imageFail');

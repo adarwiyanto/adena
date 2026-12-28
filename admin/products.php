@@ -7,6 +7,8 @@ require_once __DIR__ . '/../core/csrf.php';
 require_once __DIR__ . '/../core/rbac.php';
 require_once __DIR__ . '/../core/inventory.php';
 require_once __DIR__ . '/../lib/upload_secure.php';
+require_once __DIR__ . '/../lib/product_images.php';
+require_once __DIR__ . '/../lib/catalog_pagination.php';
 
 start_secure_session();
 require_admin();
@@ -35,7 +37,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'delet
   redirect(base_url('admin/products.php?hidden=1'));
 }
 
-$products = db()->query("SELECT * FROM products ORDER BY id DESC")->fetchAll();
+[$products, $page, $hasNext] = catalog_page('', 'id DESC');
 $purchaseFactorFormat = [
   'decimal_separator' => (string)get_number_setting('number_decimal_separator', '.'),
   'thousand_separator' => (string)get_number_setting('number_thousand_separator', ','),
@@ -80,7 +82,7 @@ $customCss = setting('custom_css', '');
               <tr>
                 <td>
                   <?php if ($p['image_path']): ?>
-                    <img class="thumb" src="<?php echo e(upload_url($p['image_path'], 'image')); ?>">
+                    <?php echo product_image_markup($p, 'produk'); ?>
                   <?php else: ?>
                     <div class="thumb" style="display:flex;align-items:center;justify-content:center;color:var(--muted)">No</div>
                   <?php endif; ?>
@@ -107,6 +109,7 @@ $customCss = setting('custom_css', '');
             <?php endforeach; ?>
           </tbody>
         </table>
+        <?php catalog_page_links('admin/products.php', $page, $hasNext); ?>
       </div>
     </div>
   </div>

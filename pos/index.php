@@ -9,6 +9,7 @@ require_once __DIR__ . '/../core/rbac.php';
 require_once __DIR__ . '/../core/inventory.php';
 require_once __DIR__ . '/../core/pos_shift.php';
 require_once __DIR__ . '/../lib/upload_secure.php';
+require_once __DIR__ . '/../lib/product_images.php';
 
 if (!function_exists('pos_safe_branch_id')) {
   function pos_safe_branch_id(): int {
@@ -343,22 +344,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       $txDiscountType = in_array($_POST['tx_discount_type'] ?? '', ['fixed', 'percent'], true)
         ? $_POST['tx_discount_type'] : 'fixed';
       if ($txDiscountType === 'percent') $txDiscountAmt = min(100.0, $txDiscountAmt);
-      $expectedTxDiscountValue = 0.0;
-      if ($txDiscountAmt > 0) {
-        $expectedTxDiscountValue = $txDiscountType === 'percent'
-          ? round($total * $txDiscountAmt / 100, 2)
-          : min($txDiscountAmt, $total);
-      }
-      $expectedFinalTotal = max(0.0, $total - $expectedTxDiscountValue);
       $cashReceived = null;
       $cashChange = null;
       $isCashPayment = in_array(strtolower((string)$paymentMethod), ['cash', 'tunai'], true) || str_contains(strtolower((string)$paymentMethod), 'cash') || str_contains(strtolower((string)$paymentMethod), 'tunai');
       if ($isCashPayment) {
         $cashReceived = (float)($_POST['cash_received'] ?? 0);
-        if ($cashReceived < $expectedFinalTotal) {
-          throw new Exception('Uang diterima kurang dari total belanja.');
-        }
-        $cashChange = $cashReceived - $expectedFinalTotal;
       }
       $customerName = trim((string)($_POST['customer_name'] ?? ''));
       $customerPhone = pos_normalize_customer_phone((string)($_POST['customer_phone'] ?? ''));
@@ -576,6 +566,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       if ($firstId > 0) {
         $db->prepare("UPDATE sales SET original_sale_id=? WHERE transaction_code=?")->execute([$firstId, $transactionCode]);
       }
+      $txDiscountValue = 0.0;
+      if ($txDiscountAmt > 0) {
+        $txDiscountValue = $txDiscountType === 'percent'
+          ? round($receiptTotal * $txDiscountAmt / 100, 2)
+          : min($txDiscountAmt, $receiptTotal);
+      }
+      $receiptFinalTotal = max(0.0, $receiptTotal - $txDiscountValue);
+      if ($cashReceived !== null) {
+        if ($cashReceived < $receiptFinalTotal) {
+          throw new Exception('Uang diterima kurang dari total belanja.');
+        }
+        $cashChange = $cashReceived - $receiptFinalTotal;
+      }
       $pointsEarned = 0;
       $pointsSpent = 0;
       $carryValue = 0;
@@ -614,13 +617,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       $db->commit();
       unset($_SESSION['pos_order_id']);
       pos_shift_log((int)$activeShift['id'], (int)($me['id'] ?? 0), 'checkout');
-      $txDiscountValue = 0.0;
-      if ($txDiscountAmt > 0) {
-        $txDiscountValue = $txDiscountType === 'percent'
-          ? round($receiptTotal * $txDiscountAmt / 100, 2)
-          : min($txDiscountAmt, $receiptTotal);
-      }
-      $receiptFinalTotal = max(0.0, $receiptTotal - $txDiscountValue);
       $receiptPaymentLabel = strtoupper($paymentMethod);
       if ($paymentBank !== null) $receiptPaymentLabel .= ' - ' . $paymentBank;
       $_SESSION['pos_receipt'] = [
@@ -1008,7 +1004,7 @@ if (!empty($rewardCart)) {
                 <div class="pos-product-card" data-name="<?php echo e(strtolower($p['name'])); ?>" data-product-id="<?php echo e((string)$p['id']); ?>" data-product-title="<?php echo e($p['name']); ?>" data-product-price="<?php echo e((string)(float)$p['price']); ?>">
                   <div class="pos-product-thumb">
                     <?php if (!empty($p['image_path'])): ?>
-                      <img src="<?php echo e(upload_url($p['image_path'], 'image')); ?>" alt="<?php echo e($p['name']); ?>">
+                      <?php echo product_image_markup($p, 'pos', 320, $p['name']); ?>
                     <?php else: ?>
                       <div class="pos-product-placeholder">No Image</div>
                     <?php endif; ?>

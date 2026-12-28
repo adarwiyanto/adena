@@ -4,6 +4,7 @@ const { store } = require('./config');
 const { localDateTimeString } = require('./time');
 const { app } = require('electron');
 const path = require('path');
+const { pathToFileURL } = require('url');
 const fs = require('fs');
 const crypto = require('crypto');
 const axios = require('axios');
@@ -62,6 +63,7 @@ function normalizeProduct(record = {}) {
     category_id: numericCategoryId,
     category_name: categoryName,
     image_path: record.image_path || record.photo || record.image || record.product_image || record.thumbnail || null,
+    image_version: /^[a-f0-9]{64}$/.test(record.image_version || '') ? record.image_version : null,
     local_image_path: record.local_image_path || null,
     image_downloaded_at: record.image_downloaded_at || null,
     is_favorite: record.is_favorite ?? 0,
@@ -149,50 +151,73 @@ async function cacheStoreIdentity(settings = {}) {
   return storeInfo;
 }
 
-function productImageEndpoint(productId, imagePath) {
-  const baseURL = String(store.get('apiBaseUrl') || '').trim().replace(/\/$/, '');
-  if (!baseURL || !productId) return '';
-  const qs = new URLSearchParams({ id: String(productId) });
-  const rawPath = String(imagePath || '').trim();
-  if (rawPath) qs.set('v', crypto.createHash('md5').update(rawPath).digest('hex').slice(0, 10));
-  return `${baseURL}/api/media/product-image.php?${qs.toString()}`;
+
+const imageRequests = new Map();
+const pendingImages = [];
+let activeImages = 0;
+
+function startQueuedImages() {
+  while (activeImages < 4 && pendingImages.length) {
+    const next = pendingImages.shift();
+    activeImages++;
+    void next().finally(() => {
+      activeImages--;
+      startQueuedImages();
+    });
+  }
 }
 
-async function downloadProductImage(productId, imagePath, previousRow) {
-  const normalizedPath = String(imagePath || '').trim();
-  if (!normalizedPath) {
-    return { local_image_path: null, image_downloaded_at: null };
-  }
-  const currentLocalPath = String(previousRow?.local_image_path || '').replace(/^file:\/\//, '');
-  const previousImagePath = String(previousRow?.image_path || '');
-  if (currentLocalPath && previousImagePath === normalizedPath && fs.existsSync(currentLocalPath)) {
-    return { local_image_path: `file://${currentLocalPath}`, image_downloaded_at: previousRow?.image_downloaded_at || localDateTimeString() };
-  }
+function downloadProductImage(product) {
+  const base = String(store.get('apiBaseUrl') || '').trim().replace(/\/$/, '');
+  const token = String(store.get('apiToken') || '').trim();
+  if (!base || !token || !product.image_path) return Promise.resolve(null);
 
-  const imageURL = productImageEndpoint(productId, normalizedPath) || toAbsoluteImageUrl(normalizedPath);
-  if (!imageURL) return { local_image_path: null, image_downloaded_at: null };
-  const imagesDir = path.join(app.getPath('userData'), 'product-images');
-  fs.mkdirSync(imagesDir, { recursive: true });
+  const key = crypto.createHash('sha256')
+    .update(JSON.stringify([base, token, product.id, product.image_path, product.image_version])).digest('hex');
+  if (imageRequests.has(key)) return imageRequests.get(key);
 
-  const hash = crypto.createHash('md5').update(`${productId}-${normalizedPath}`).digest('hex').slice(0, 12);
-  const extensionFromUrl = (new URL(imageURL)).pathname.split('.').pop();
-  const ext = extensionFromUrl && /^[a-zA-Z0-9]{2,5}$/.test(extensionFromUrl) ? extensionFromUrl.toLowerCase() : 'jpg';
-  const filename = `product_${productId}_${hash}.${ext}`;
-  const localFile = path.join(imagesDir, filename);
-
-  if (fs.existsSync(localFile) && previousImagePath === normalizedPath) {
-    return { local_image_path: `file://${localFile}`, image_downloaded_at: previousRow?.image_downloaded_at || localDateTimeString() };
-  }
-
-  const apiToken = String(store.get('apiToken') || '').trim();
-  const requestOptions = {
-    responseType: 'arraybuffer',
-    timeout: 20000,
-    headers: apiToken ? { Authorization: `Bearer ${apiToken}` } : {}
-  };
-  const response = await axios.get(imageURL, requestOptions);
-  fs.writeFileSync(localFile, response.data);
-  return { local_image_path: `file://${localFile}`, image_downloaded_at: localDateTimeString() };
+  const task = new Promise((resolve, reject) => {
+    pendingImages.push(async () => {
+      try {
+        const url = new URL(base + '/api/media/product-image.php');
+        url.search = new URLSearchParams({ id: product.id, thumbnail: '1', v: product.image_version || '' });
+        const folder = path.join(app.getPath('userData'), 'product-images');
+        fs.mkdirSync(folder, { recursive: true });
+        const extensions = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' };
+        const existing = Object.values(extensions).map((ext) => path.join(folder, key + '.' + ext)).find((file) => fs.existsSync(file));
+        if (existing) {
+          resolve(pathToFileURL(existing).href);
+        } else {
+          const response = await axios.get(url.toString(), {
+            responseType: 'arraybuffer',
+            timeout: 20000,
+            maxContentLength: 8 * 1024 * 1024,
+            maxRedirects: 0,
+            headers: { Authorization: 'Bearer ' + token }
+          });
+          const mime = String(response.headers['content-type'] || '').split(';')[0].toLowerCase();
+          const ext = extensions[mime];
+          if (!ext || !response.data?.byteLength || (product.image_version && response.headers.etag !== '"' + product.image_version + '"')) {
+            throw new Error('Respons atau versi gambar POS tidak valid');
+          }
+          const target = path.join(folder, key + '.' + ext);
+          const temporary = target + '.' + crypto.randomUUID() + '.tmp';
+          try {
+            fs.writeFileSync(temporary, response.data, { flag: 'wx' });
+            fs.renameSync(temporary, target);
+          } finally {
+            fs.rmSync(temporary, { force: true });
+          }
+          resolve(pathToFileURL(target).href);
+        }
+      } catch (error) {
+        reject(error);
+      }
+    });
+  }).finally(() => imageRequests.delete(key));
+  imageRequests.set(key, task);
+  startQueuedImages();
+  return task;
 }
 
 function saveMasterData(data, { fullSync = false, normalizedProducts = [] } = {}) {
@@ -203,11 +228,11 @@ function saveMasterData(data, { fullSync = false, normalizedProducts = [] } = {}
         .forEach((table) => db.prepare(`DELETE FROM ${table}`).run());
     }
 
-    const upsertProduct = db.prepare(`INSERT INTO products (id, name, price, category, category_id, category_name, image_path, local_image_path, image_downloaded_at, is_favorite, is_best_seller, show_on_pos, track_stock, updated_at)
-      VALUES (@id, @name, @price, @category, @category_id, @category_name, @image_path, @local_image_path, @image_downloaded_at, @is_favorite, @is_best_seller, @show_on_pos, @track_stock, @updated_at)
+    const upsertProduct = db.prepare(`INSERT INTO products (id, name, price, category, category_id, category_name, image_path, image_version, local_image_path, image_downloaded_at, is_favorite, is_best_seller, show_on_pos, track_stock, updated_at)
+      VALUES (@id, @name, @price, @category, @category_id, @category_name, @image_path, @image_version, @local_image_path, @image_downloaded_at, @is_favorite, @is_best_seller, @show_on_pos, @track_stock, @updated_at)
       ON CONFLICT(id) DO UPDATE SET
         name=excluded.name, price=excluded.price, category=excluded.category, category_id=excluded.category_id,
-        category_name=excluded.category_name, image_path=excluded.image_path, local_image_path=excluded.local_image_path, image_downloaded_at=excluded.image_downloaded_at, is_favorite=excluded.is_favorite,
+        category_name=excluded.category_name, image_path=excluded.image_path, image_version=excluded.image_version, local_image_path=excluded.local_image_path, image_downloaded_at=excluded.image_downloaded_at, is_favorite=excluded.is_favorite,
         is_best_seller=excluded.is_best_seller, show_on_pos=excluded.show_on_pos, track_stock=excluded.track_stock,
         updated_at=excluded.updated_at`);
     normalizedProducts.forEach((r) => upsertProduct.run({
@@ -218,6 +243,7 @@ function saveMasterData(data, { fullSync = false, normalizedProducts = [] } = {}
       category_id: r.category_id ?? null,
       category_name: r.category_name || null,
       image_path: r.image_path || null,
+      image_version: r.image_version || null,
       local_image_path: r.local_image_path || null,
       image_downloaded_at: r.image_downloaded_at || null,
       is_favorite: r.is_favorite ?? 0,
@@ -305,7 +331,7 @@ async function syncMaster(_options = {}) {
 
     const payload = resp.data || {};
     const db = initDb();
-    const existingProduct = db.prepare('SELECT id, image_path, local_image_path, image_downloaded_at FROM products WHERE id = ?');
+    const existingProduct = db.prepare('SELECT id, image_path, image_version, local_image_path, image_downloaded_at FROM products WHERE id = ?');
     const normalizedProducts = [];
     let thumbnailDownloaded = 0;
     let thumbnailFailed = 0;
@@ -314,19 +340,11 @@ async function syncMaster(_options = {}) {
       const normalized = normalizeProduct(record);
       const prev = existingProduct.get(normalized.id);
 
-      // Hybrid thumbnail strategy:
-      // Sync only stores image metadata and preserves any previously cached file.
-      // The renderer loads the online image immediately and then asks the main
-      // process to cache it in the background. This prevents a bad/slow image
-      // download from blocking the whole master sync.
-      if (prev && String(prev.image_path || '') === String(normalized.image_path || '') && prev.local_image_path) {
-        normalized.local_image_path = prev.local_image_path;
-        normalized.image_downloaded_at = prev.image_downloaded_at || null;
-        thumbnailDownloaded += 1;
-      } else {
-        normalized.local_image_path = null;
-        normalized.image_downloaded_at = null;
-      }
+      // Keep a local fallback while the authenticated queue fetches the new version.
+      normalized.local_image_path = normalized.image_path ? prev?.local_image_path || null : null;
+      const sameImage = prev?.image_path === normalized.image_path && prev?.image_version === normalized.image_version;
+      normalized.image_downloaded_at = sameImage ? prev?.image_downloaded_at || null : null;
+      if (normalized.image_downloaded_at) thumbnailDownloaded += 1;
 
       normalizedProducts.push(normalized);
     }
@@ -368,38 +386,23 @@ async function syncMaster(_options = {}) {
 }
 
 
-async function cacheProductImage(productId, imagePath) {
+async function cacheProductImage(productId) {
   const id = Number(productId);
-  if (!Number.isFinite(id) || id <= 0) {
-    return { ok: false, message: 'ID produk tidak valid' };
-  }
-
+  if (!Number.isSafeInteger(id) || id <= 0) return { ok: false };
   const db = initDb();
-  const row = db.prepare('SELECT id, image_path, local_image_path, image_downloaded_at FROM products WHERE id = ?').get(id);
-  const targetImagePath = String(imagePath || row?.image_path || '').trim();
-  if (!row || !targetImagePath) {
-    return { ok: false, message: 'Produk belum memiliki image_path' };
-  }
-
+  const row = db.prepare('SELECT id, image_path, image_version FROM products WHERE id = ?').get(id);
+  if (!row?.image_path) return { ok: false };
   try {
-    const imageState = await downloadProductImage(id, targetImagePath, row);
-    if (!imageState.local_image_path) {
-      return { ok: false, message: 'Gagal membuat cache gambar lokal' };
-    }
-
-    db.prepare('UPDATE products SET image_path = ?, local_image_path = ?, image_downloaded_at = ? WHERE id = ?')
-      .run(targetImagePath, imageState.local_image_path, imageState.image_downloaded_at, id);
-
-    return {
-      ok: true,
-      productId: id,
-      image_path: targetImagePath,
-      local_image_path: imageState.local_image_path,
-      image_downloaded_at: imageState.image_downloaded_at
-    };
+    const localPath = await downloadProductImage(row);
+    if (!localPath) return { ok: false };
+    const result = db.prepare(`UPDATE products SET local_image_path = ?, image_downloaded_at = ?
+      WHERE id = ? AND image_path = ? AND image_version IS ?`)
+      .run(localPath, localDateTimeString(), id, row.image_path, row.image_version);
+    if (!result.changes) return { ok: false };
+    return { ok: true, local_image_path: localPath };
   } catch (error) {
     console.warn('[image:cache] failed', id, error.message);
-    return { ok: false, productId: id, message: error.message };
+    return { ok: false };
   }
 }
 

@@ -8,6 +8,7 @@ require_once __DIR__ . '/../core/rbac.php';
 require_once __DIR__ . '/../core/inventory.php';
 require_once __DIR__ . '/../core/ops14.php';
 require_once __DIR__ . '/../lib/upload_secure.php';
+require_once __DIR__ . '/../lib/product_images.php';
 
 start_secure_session();
 require_admin();
@@ -102,18 +103,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     // Upload foto (opsional)
     $imagePath = $product['image_path'];
     if (!empty($_FILES['image']['name'])) {
-      $upload = upload_secure($_FILES['image'], 'image');
+      $upload = upload_secure($_FILES['image'], 'image', true);
       if (empty($upload['ok'])) throw new Exception($upload['error'] ?? 'Upload gagal.');
 
-      // Hapus foto lama
-      if ($imagePath) {
-        if (upload_is_legacy_path($imagePath)) {
-          $old = __DIR__ . '/../' . $imagePath;
-          if (file_exists($old)) @unlink($old);
-        } else {
-          upload_secure_delete($imagePath, 'image');
-        }
-      }
       $imagePath = $upload['name'];
     }
 
@@ -125,6 +117,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       $stmt->execute([$name, $category, $isBestSeller, $price, $imagePath, $productType, $trackStock, $isPriceEditable, $includeInSalesReport, $allowDirectPurchase, $allowBom, $showOnPos, $showOnLanding, $baseUnit, $purchaseUnit, $purchaseToBaseFactor, $saleUnit, $saleToBaseFactor]);
     }
 
+    product_image_publish_for_product($id ?: (int)db()->lastInsertId());
     redirect(base_url('admin/products.php'));
   } catch (Throwable $e) {
     $err = $e->getMessage();
@@ -244,7 +237,7 @@ $customCss = setting('custom_css', '');
             <?php if (!empty($product['image_path'])): ?>
               <div class="helper">
                 <small>Foto saat ini:</small>
-                <img class="thumb" src="<?php echo e(upload_url($product['image_path'], 'image')); ?>">
+                <?php echo product_image_markup($product, 'produk'); ?>
               </div>
             <?php endif; ?>
           </div>

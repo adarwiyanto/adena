@@ -1,7 +1,7 @@
 <?php
 require_once __DIR__ . '/../config/upload.php';
 
-function upload_secure(array $file, string $type = 'image'): array {
+function upload_secure(array $file, string $type = 'image', bool $productImage = false): array {
   if (!isset($file['error']) || $file['error'] !== UPLOAD_ERR_OK) {
     return ['ok' => false, 'error' => 'Upload gagal.'];
   }
@@ -38,6 +38,15 @@ function upload_secure(array $file, string $type = 'image'): array {
   $newName = bin2hex(random_bytes(16)) . '.' . $ext;
   $targetDir = $type === 'doc' ? UPLOAD_DOC : UPLOAD_IMG;
   $dest = $targetDir . $newName;
+
+  if ($type === 'image' && $productImage) {
+    require_once __DIR__ . '/product_images.php';
+    try {
+      product_image_generate($newName, $tmp);
+    } catch (Throwable $e) {
+      return ['ok' => false, 'error' => $e->getMessage()];
+    }
+  }
 
   if (!move_uploaded_file($tmp, $dest)) {
     return ['ok' => false, 'error' => 'Gagal menyimpan file upload.'];
