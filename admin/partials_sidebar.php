@@ -2,11 +2,13 @@
 require_once __DIR__ . '/../core/functions.php';
 require_once __DIR__ . '/../core/auth.php';
 require_once __DIR__ . '/../core/rbac.php';
+require_once __DIR__ . '/../core/guide_payments.php';
 
 $appName = app_config()['app']['name'];
 $u = current_user();
 ensure_rbac_schema();
 $resolvedRole = resolve_user_role(is_array($u) ? $u : []);
+$guidePaymentsAllowed = adena_can_record_guide_payment((string)($resolvedRole['role_key'] ?? ''));
 $displayRole = (string)($resolvedRole['role_name'] ?? '');
 $financeKpiAllowed = in_array(strtolower((string)($resolvedRole['role_key'] ?? '')), ['owner','admin'], true);
 if ($displayRole === '') {
@@ -161,18 +163,23 @@ if ($apiPairingCanSee) {
     <?php endif; ?>
 
 
-    <?php if ($financeKpiAllowed): ?>
+    <?php if ($financeKpiAllowed || $guidePaymentsAllowed): ?>
       <div class="item">
         <button type="button" data-toggle-submenu="#m-keuangan">
           <div class="mi">💰</div><div class="label">Keuangan</div>
           <div class="chev">▾</div>
         </button>
         <div class="submenu" id="m-keuangan">
+          <?php if ($guidePaymentsAllowed): ?>
+          <a href="<?=e(base_url('admin/guide_payments.php'))?>">Pembayaran Guide</a>
+          <?php endif; ?>
+          <?php if ($financeKpiAllowed): ?>
           <a href="<?php echo e(base_url('admin/finance.php?tab=summary')); ?>">Ringkasan Keuangan</a>
           <a href="<?php echo e(base_url('admin/finance.php?tab=purchases')); ?>">Pembelian</a>
           <a href="<?php echo e(base_url('admin/finance.php?tab=expenses')); ?>">Pengeluaran</a>
           <a href="<?php echo e(base_url('admin/finance.php?tab=payments')); ?>">Permintaan Pembayaran</a>
           <a href="<?php echo e(base_url('admin/finance.php?tab=settings')); ?>">Setting Jenis Pengeluaran</a>
+          <?php endif; ?>
         </div>
       </div>
     <?php endif; ?>
